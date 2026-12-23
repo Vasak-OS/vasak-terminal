@@ -39,27 +39,49 @@ impl Servicio {
     fn forward(&self, pid: u32, argv: Vec<String>, cwd: String) {
         // Mientras quien invocó sigue bloqueado en esta llamada, su `/proc` está
         // disponible. Se lee acá, en el hilo de D-Bus, antes de saltar al
-        // principal.
+        // principal. La decisión overlay/ventana también se toma acá, con lógica
+        // pura (`decidir_forward`), para no depender de un runtime de Tauri.
         let entorno = entorno_de_proceso(pid);
+        let es_overlay = self.app.state::<crate::structs::AppState>().is_overlay;
+        let accion = decidir_forward(es_overlay, &argv);
         let app = self.app.clone();
-        let app_principal = app.clone();
 
         // La ventana y el overlay son GTK: se tocan en el hilo principal. Esta
         // función corre en el hilo de D-Bus, y además `OVERLAY_WIN` es un
         // `thread_local` del hilo principal, donde se arma el desplegable.
-        let _ = app_principal.run_on_main_thread(move || {
-            // `--overlay` se lee con el mismo parser que el resto: un `--overlay`
-            // después de un `-e` es del programa, no nuestro.
-            let pide_overlay = crate::argumentos::leer(argv.get(1..).unwrap_or(&[])).overlay;
-            if app.state::<crate::structs::AppState>().is_overlay && pide_overlay {
+        let _ = app.clone().run_on_main_thread(move || match accion {
+            AccionForward::AlternarOverlay => {
                 let _ = crate::commands::mostrar_overlay();
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.emit("vterminal:toggle-overlay", ());
                 }
-                return;
             }
-            crate::abrir_ventana(&app, &argv, PathBuf::from(cwd), entorno);
+            AccionForward::AbrirVentana => {
+                crate::abrir_ventana(&app, &argv, PathBuf::from(cwd), entorno);
+            }
         });
+    }
+}
+
+/// Qué hace el residente con una invocación forwardeada.
+#[derive(Debug, PartialEq, Eq)]
+enum AccionForward {
+    /// Alternar el desplegable (sólo en el proceso overlay).
+    AlternarOverlay,
+    /// Abrir una ventana nueva sobre este backend.
+    AbrirVentana,
+}
+
+/// Decide la acción de una invocación forwardeada: alterna el desplegable sólo si
+/// este proceso es el overlay y la invocación pidió `--overlay`. `--overlay` se lee
+/// con el mismo parser que el resto —un `--overlay` después de un `-e` es del
+/// programa, no nuestro—. Pura, para poder probar la decisión sin un `AppHandle`.
+fn decidir_forward(es_overlay: bool, argv: &[String]) -> AccionForward {
+    let pide_overlay = crate::argumentos::leer(argv.get(1..).unwrap_or(&[])).overlay;
+    if es_overlay && pide_overlay {
+        AccionForward::AlternarOverlay
+    } else {
+        AccionForward::AbrirVentana
     }
 }
 
@@ -160,14 +182,7 @@ fn tomar_o_forwardear(app: &AppHandle) {
 /// bus): quien llama decide si reintenta tomar el nombre.
 fn forwardear(nombre: &str, ruta: &str) -> Result<(), zbus::Error> {
     let conexion = Connection::session()?;
-
-    let pid = std::process::id();
-    let argv: Vec<String> = std::env::args().collect();
-    let cwd = std::env::current_dir()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-
+    let (pid, argv, cwd) = datos_de_forward();
     conexion.call_method(
         Some(nombre),
         ruta,
@@ -176,6 +191,18 @@ fn forwardear(nombre: &str, ruta: &str) -> Result<(), zbus::Error> {
         &(pid, argv, cwd),
     )?;
     Ok(())
+}
+
+/// El pid, el `argv` y el `cwd` de este proceso, lo que se le manda al residente.
+/// Separado del envío para poder probar el armado sin un bus.
+fn datos_de_forward() -> (u32, Vec<String>, String) {
+    let pid = std::process::id();
+    let argv: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    (pid, argv, cwd)
 }
 
 /// El plugin de Tauri que instala la instancia única. Va primero entre los
@@ -192,7 +219,10 @@ pub fn init() -> TauriPlugin<Wry> {
 
 #[cfg(test)]
 mod pruebas {
-    use super::{derivar_nombre_ruta, entorno_de_proceso, parsear_environ};
+    use super::{
+        datos_de_forward, decidir_forward, derivar_nombre_ruta, entorno_de_proceso,
+        parsear_environ, AccionForward,
+    };
 
     fn par(clave: &str, valor: &str) -> (String, String) {
         (clave.to_string(), valor.to_string())
@@ -279,5 +309,58 @@ mod pruebas {
     #[test]
     fn un_pid_inexistente_no_tiene_entorno() {
         assert_eq!(entorno_de_proceso(u32::MAX), None);
+    }
+
+    fn argv(partes: &[&str]) -> Vec<String> {
+        partes.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn el_overlay_se_alterna_solo_en_el_proceso_overlay_que_lo_pide() {
+        assert_eq!(
+            decidir_forward(true, &argv(&["vasak-terminal", "--overlay"])),
+            AccionForward::AlternarOverlay
+        );
+    }
+
+    #[test]
+    fn sin_overlay_en_el_proceso_se_abre_ventana_aunque_lo_pidan() {
+        assert_eq!(
+            decidir_forward(false, &argv(&["vasak-terminal", "--overlay"])),
+            AccionForward::AbrirVentana
+        );
+    }
+
+    #[test]
+    fn sin_pedir_overlay_se_abre_ventana() {
+        assert_eq!(
+            decidir_forward(true, &argv(&["vasak-terminal"])),
+            AccionForward::AbrirVentana
+        );
+    }
+
+    #[test]
+    fn un_overlay_despues_de_e_es_del_programa_y_no_alterna() {
+        assert_eq!(
+            decidir_forward(true, &argv(&["vasak-terminal", "-e", "htop", "--overlay"])),
+            AccionForward::AbrirVentana
+        );
+    }
+
+    #[test]
+    fn los_datos_de_forward_son_los_de_este_proceso() {
+        let (pid, argv, cwd) = datos_de_forward();
+        assert_eq!(pid, std::process::id());
+        assert!(!argv.is_empty());
+        assert!(!cwd.is_empty());
+        assert_eq!(
+            cwd,
+            std::env::current_dir().unwrap().to_string_lossy().as_ref()
+        );
+    }
+
+    #[test]
+    fn un_argv_vacio_no_alterna_el_overlay_y_abre_ventana() {
+        assert_eq!(decidir_forward(true, &[]), AccionForward::AbrirVentana);
     }
 }

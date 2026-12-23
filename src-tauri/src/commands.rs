@@ -264,6 +264,34 @@ async fn get_session(
         .ok_or_else(|| format!("Session not found: {}", session_id))
 }
 
+/// Los candidatos a shell cuando no hay un `-e`: primero `$SHELL` si está, y
+/// después los de siempre, sin repetir. Cada candidato es un `argv` de un solo
+/// elemento, en orden de preferencia.
+fn shell_candidates() -> Vec<Vec<String>> {
+    shell_candidates_de(env::var("SHELL").ok())
+}
+
+/// Lo mismo, con el valor de `$SHELL` por parámetro para poder probarlo sin
+/// tocar el entorno del proceso.
+fn shell_candidates_de(shell_env: Option<String>) -> Vec<Vec<String>> {
+    let mut shells: Vec<String> = Vec::new();
+
+    if let Some(shell_env) = shell_env {
+        let shell_env = shell_env.trim();
+        if !shell_env.is_empty() {
+            shells.push(shell_env.to_string());
+        }
+    }
+
+    for shell in ["/bin/bash", "/bin/sh", "bash", "sh"] {
+        if !shells.iter().any(|s| s == shell) {
+            shells.push(shell.to_string());
+        }
+    }
+
+    shells.into_iter().map(|shell| vec![shell]).collect()
+}
+
 #[tauri::command]
 // create a shell and add to it the $TERM env variable so we can use clear and other commands
 pub async fn async_create_shell(
@@ -340,24 +368,7 @@ pub async fn async_create_shell(
     // ventana se abre, parece que funcionó, y lo que se pidió no corrió nunca.
     let candidates: Vec<Vec<String>> = match &pedido {
         Some(argv) => vec![argv.clone()],
-        None => {
-            let mut shells: Vec<String> = Vec::new();
-
-            if let Ok(shell_env) = env::var("SHELL") {
-                let shell_env = shell_env.trim();
-                if !shell_env.is_empty() {
-                    shells.push(shell_env.to_string());
-                }
-            }
-
-            for shell in ["/bin/bash", "/bin/sh", "bash", "sh"] {
-                if !shells.iter().any(|s| s == shell) {
-                    shells.push(shell.to_string());
-                }
-            }
-
-            shells.into_iter().map(|shell| vec![shell]).collect()
-        }
+        None => shell_candidates(),
     };
 
     let mut spawn_errors: Vec<String> = Vec::new();
@@ -839,5 +850,75 @@ mod tests {
         // Justo en el límite tampoco se toca.
         let justo = "a".repeat(CMDLINE_MAX);
         assert_eq!(parse_cmdline(justo.as_bytes()).unwrap(), justo);
+    }
+}
+
+#[cfg(test)]
+mod tests_shells {
+    use super::*;
+
+    const DE_SIEMPRE: [&str; 4] = ["/bin/bash", "/bin/sh", "bash", "sh"];
+
+    fn aplanar(candidatos: &[Vec<String>]) -> Vec<&str> {
+        candidatos.iter().map(|c| c[0].as_str()).collect()
+    }
+
+    #[test]
+    fn con_shell_propia_va_primera_y_siguen_las_de_siempre() {
+        let candidatos = shell_candidates_de(Some("/usr/bin/fish".to_string()));
+        let nombres = aplanar(&candidatos);
+        assert_eq!(nombres[0], "/usr/bin/fish");
+        assert_eq!(&nombres[1..], DE_SIEMPRE);
+    }
+
+    #[test]
+    fn sin_shell_en_el_entorno_quedan_solo_las_de_siempre_en_orden() {
+        let candidatos = shell_candidates_de(None);
+        assert_eq!(aplanar(&candidatos), DE_SIEMPRE);
+    }
+
+    #[test]
+    fn una_shell_vacia_o_de_espacios_se_ignora() {
+        for valor in ["", "   ", "\t \n"] {
+            let candidatos = shell_candidates_de(Some(valor.to_string()));
+            assert_eq!(aplanar(&candidatos), DE_SIEMPRE, "valor: {valor:?}");
+        }
+    }
+
+    #[test]
+    fn la_shell_propia_se_recorta_de_espacios() {
+        let candidatos = shell_candidates_de(Some("  /usr/bin/zsh \n".to_string()));
+        assert_eq!(aplanar(&candidatos)[0], "/usr/bin/zsh");
+    }
+
+    #[test]
+    fn una_shell_que_coincide_con_una_de_siempre_no_se_repite() {
+        for repetida in DE_SIEMPRE {
+            let candidatos = shell_candidates_de(Some(repetida.to_string()));
+            let nombres = aplanar(&candidatos);
+            assert_eq!(nombres.len(), DE_SIEMPRE.len(), "repetida: {repetida}");
+            assert_eq!(nombres[0], repetida);
+            assert_eq!(nombres.iter().filter(|n| **n == repetida).count(), 1);
+            for esperada in DE_SIEMPRE {
+                assert!(nombres.contains(&esperada), "falta {esperada}");
+            }
+        }
+    }
+
+    #[test]
+    fn cada_candidato_es_un_argv_de_un_solo_elemento() {
+        let candidatos = shell_candidates_de(Some("/usr/bin/fish".to_string()));
+        assert!(candidatos.iter().all(|c| c.len() == 1));
+    }
+
+    #[test]
+    fn el_envoltorio_toma_la_shell_del_entorno_y_deja_las_de_siempre() {
+        // No se toca el entorno del proceso: sólo se comprueba la forma.
+        let candidatos = shell_candidates();
+        let nombres = aplanar(&candidatos);
+        for esperada in DE_SIEMPRE {
+            assert!(nombres.contains(&esperada), "falta {esperada}");
+        }
+        assert!(candidatos.iter().all(|c| c.len() == 1));
     }
 }

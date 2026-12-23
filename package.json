@@ -1,7 +1,7 @@
 {
   "name": "vasak-terminal",
   "private": true,
-  "version": "0.12.7",
+  "version": "0.13.0",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -23,22 +23,22 @@
     "@vasakgroup/tauri-plugin-i18n": "^2.3.2",
     "@vasakgroup/vue-libvasak": "^2.24.1",
     "pinia": "^3.0.4",
-    "vue": "^3.5.47",
+    "vue": "^3.5.48",
     "xterm": "^5.3.0",
     "xterm-addon-fit": "^0.8.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.12",
     "@happy-dom/global-registrator": "^20.14.6",
     "@tauri-apps/cli": "~2.12.6",
-    "@types/node": "^26.6.11",
-    "@vitejs/plugin-vue": "^6.1.1",
-    "@vue/compiler-sfc": "^3.5.47",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "@vue/compiler-sfc": "^3.5.48",
     "@vue/test-utils": "^2.6.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
-    "vite": "^8.4.2",
-    "vue-tsc": "^3.4.1"
+    "vite": "^8.4.5",
+    "vue-tsc": "^3.4.4"
   },
   "vasak": {
     "bibliotecasAtrasadas": {

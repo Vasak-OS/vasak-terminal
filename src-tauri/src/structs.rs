@@ -2,7 +2,8 @@ use portable_pty::PtyPair;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{atomic::AtomicU32, Arc, Mutex},
 };
 use tauri::{async_runtime::Mutex as AsyncMutex, ipc::Channel, ipc::InvokeResponseBody};
 
@@ -18,6 +19,12 @@ pub struct TerminalSession {
     pub reader: AsyncMutex<Option<Box<dyn Read + Send>>>,
     pub shell_started: AsyncMutex<bool>,
     pub shell_pid: AsyncMutex<Option<u32>>,
+    /// El `starttime` (campo 22 de `/proc/<pid>/stat`) de la shell, capturado al
+    /// arrancarla. Identifica **esta** encarnación del proceso: un pid cosechado
+    /// que el núcleo reusa para otro proceso tiene otro `starttime`, así que
+    /// comparar el `starttime` antes de señalar evita mandarle SIGHUP a un proceso
+    /// ajeno que heredó el número. `None` si no se pudo leer al arrancar.
+    pub shell_starttime: AsyncMutex<Option<u64>>,
     /// Se pone en `false` al cerrar la pestaña, para que el lector corte.
     ///
     /// El hilo lector tiene su propio `Arc<TerminalSession>` y está bloqueado en
@@ -33,22 +40,48 @@ pub struct TerminalSession {
     /// `Mutex` común y no el asíncrono: el lector es un hilo bloqueante y no
     /// puede esperar en un `await`.
     pub output: Mutex<Option<Channel<InvokeResponseBody>>>,
+    /// La ventana (su label) dueña de esta sesión. Se registra al crear la shell
+    /// para cerrar las sesiones de una ventana cuando esa ventana se destruye,
+    /// sin tocar las de las demás —el backend sobrevive a la ventana—.
+    pub window_label: Mutex<Option<String>>,
+}
+
+/// La intención de lanzamiento de **una** ventana: lo que pidió el `argv` que la
+/// abrió. Cada ventana —la inicial `main` y las que crea una segunda invocación
+/// reusando el backend— tiene la suya, keyada por el label de la ventana, para
+/// que la primera pestaña de esa ventana reciba su programa y su comando de
+/// arranque, y no los de otra ventana.
+#[derive(Default)]
+pub struct LaunchIntent {
+    /// El programa que pidió `-e`, si pidió alguno. Se **saca** cuando la primera
+    /// shell de la ventana arranca de verdad: quien abra una pestaña nueva en esa
+    /// misma ventana recibe su shell y no otra copia del programa.
+    pub program: Option<Vec<String>>,
+    /// El comando de arranque —entrar a un directorio, correr un guion— que sale
+    /// de los argumentos sueltos de la invocación. Lo reclama una sola pestaña.
+    pub startup_command: Option<String>,
+    /// Qué pestaña reclamó el comando de arranque de esta ventana.
+    pub startup_claim: Option<String>,
+    /// El `cwd` de quien invocó. `portable-pty` no hereda el directorio, así que
+    /// la shell de la ventana arranca acá, y un `-e` relativo se resuelve contra
+    /// él y no contra el del proceso que ya estaba corriendo.
+    pub cwd: Option<PathBuf>,
+    /// El entorno de quien invocó (`KEY=VALUE`), leído de `/proc/<pid>/environ` de
+    /// la segunda invocación. `portable-pty` arranca con el entorno del backend
+    /// residente, así que sin esto un `-e` corría con el PATH, el SHELL y la
+    /// configuración del backend y no con los de quien abrió la ventana. `None`
+    /// para la ventana inicial `main`, que ya corre en el entorno de su lanzador.
+    pub env: Option<Vec<(String, String)>>,
 }
 
 pub struct AppState {
     pub sessions: Arc<AsyncMutex<HashMap<String, Arc<TerminalSession>>>>,
-    pub startup_command_state: Arc<AsyncMutex<StartupCommandState>>,
+    /// Intención de lanzamiento por ventana (label -> intención). Candado común y
+    /// no asíncrono: son miradas y escrituras cortas, sin `await` sostenido, así
+    /// el callback de instancia única —que no es `async`— también puede sembrar
+    /// la ventana nueva antes de construirla.
+    pub launch: Mutex<HashMap<String, LaunchIntent>>,
     pub is_overlay: bool,
-    /// El programa que pidió la línea de comandos con `-e`, si pidió alguno.
-    ///
-    /// Se **saca** la primera vez que se crea una sesión, y por eso es un
-    /// `Option` detrás de un candado y no un campo de sólo lectura: quien abra
-    /// una pestaña nueva en esa misma ventana tiene que recibir su shell y no
-    /// otra copia del programa.
-    pub comando: Arc<AsyncMutex<Option<Vec<String>>>>,
-}
-
-pub struct StartupCommandState {
-    pub command: Option<String>,
-    pub claim: Option<String>,
+    /// Numera las ventanas nuevas para darles un label único (`term-<n>`).
+    pub next_window: AtomicU32,
 }

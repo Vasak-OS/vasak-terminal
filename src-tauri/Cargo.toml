@@ -1,6 +1,6 @@
 [package]
 name = "vasak-terminal"
-version = "0.12.7"
+version = "0.13.0"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -31,7 +31,9 @@ tauri-plugin-vicons = "2"
 tauri-plugin-config-manager = "2.13"
 tauri-plugin-i18n-vsk = "2.3.0"
 tauri-plugin-vsk-contextual-menu = "2"
-tauri-plugin-single-instance = "2"
+# Instancia única propia (ver src/instancia_unica.rs): reemplaza a
+# tauri-plugin-single-instance para forwardear también el entorno del lanzador.
+zbus = "5"
 portable-pty = "0.9.0"
 shell-words = "1"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }

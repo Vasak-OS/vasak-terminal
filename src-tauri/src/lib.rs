@@ -1,5 +1,6 @@
 pub mod argumentos;
 mod commands;
+mod instancia_unica;
 mod structs;
 
 use crate::argumentos::Invocacion;
@@ -8,7 +9,7 @@ use crate::commands::{
     async_get_shell_status, async_resize_pty, async_take_startup_command, async_write_to_pty,
     clipboard_read_text, clipboard_write_text, hide_overlay, is_overlay_mode, show_overlay,
 };
-use crate::structs::{AppState, StartupCommandState};
+use crate::structs::{AppState, LaunchIntent};
 use shell_words::split as split_shell_words;
 use std::{
     collections::HashMap,
@@ -18,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tauri::{async_runtime::Mutex as AsyncMutex, Emitter, Manager};
+use tauri::{async_runtime::Mutex as AsyncMutex, Manager};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -153,10 +154,23 @@ fn build_script_command(path: &Path) -> Option<String> {
     None
 }
 
-fn resolve_startup_command_from_args() -> Option<String> {
-    let launch_target = env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
+/// El comando de arranque a partir de argumentos sueltos, resueltos contra un
+/// directorio base —el `cwd` de quien invocó—. El primer argumento que exista
+/// como ruta decide: un directorio hace un `cd`, un guion se corre. Resolver
+/// contra la base importa para las ventanas nuevas: una segunda invocación trae
+/// su propio `cwd`, y un argumento relativo es relativo a ése, no al del proceso
+/// que ya estaba corriendo.
+fn startup_command_de(args: &[String], base: &Path) -> Option<String> {
+    let launch_target = args
+        .iter()
+        .map(|arg| {
+            let ruta = PathBuf::from(arg);
+            if ruta.is_absolute() {
+                ruta
+            } else {
+                base.join(ruta)
+            }
+        })
         .find(|arg| arg.exists())?;
 
     if launch_target.is_dir() {
@@ -170,6 +184,99 @@ fn resolve_startup_command_from_args() -> Option<String> {
 
     build_script_command(&launch_target)
 }
+
+fn resolve_startup_command_from_args() -> Option<String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let base = env::current_dir().unwrap_or_default();
+    startup_command_de(&args, &base)
+}
+
+/// Abre una ventana nueva sobre este mismo backend para una segunda invocación,
+/// en lugar de levantar otro proceso. Siembra la intención de lanzamiento de la
+/// ventana —su programa `-e` y su comando de arranque— keyada por el label antes
+/// de construirla, así la primera pestaña recibe lo suyo y no lo de otra ventana.
+/// Calcula la intención de lanzamiento de una ventana —qué PATH mirar, el programa
+/// `-e` y el comando de arranque— a partir de su `argv`, su `cwd` y el entorno
+/// forwardeado. Separada de `abrir_ventana` para poder probar la lógica sin
+/// construir una ventana de Tauri.
+fn intent_de_invocacion(
+    argv: &[String],
+    cwd: PathBuf,
+    entorno: Option<Vec<(String, String)>>,
+) -> LaunchIntent {
+    // `argv` llega con el nombre del programa de primero, igual que en `main`.
+    let args = argv.get(1..).unwrap_or(&[]);
+    // El PATH de quien invocó, forwardeado: desambiguar un `-e "x y"` y resolver
+    // un nombre pelado tienen que mirar el mismo PATH con el que después se
+    // spawnea, no el del backend residente. Sin entorno forwardeado, el del
+    // proceso.
+    let rutas = match &entorno {
+        Some(env) => crate::argumentos::rutas_de_entorno(env),
+        None => crate::argumentos::rutas_del_entorno(),
+    };
+    // Con el `cwd` de quien invocó: un `-e ./guion` suyo es relativo a ése, no al
+    // del backend que ya estaba corriendo.
+    let inv = crate::argumentos::leer_en_con_rutas(args, &cwd, &rutas);
+
+    // El comando de arranque sólo cuando no hay `-e`, igual que en la ventana
+    // inicial: con `-e` el programa pedido es el único candidato.
+    let startup_command = if inv.comando.is_none() {
+        startup_command_de(args, &cwd)
+    } else {
+        None
+    };
+
+    LaunchIntent {
+        program: inv.comando,
+        startup_command,
+        startup_claim: None,
+        cwd: Some(cwd),
+        env: entorno,
+    }
+}
+
+pub fn abrir_ventana(
+    app: &tauri::AppHandle,
+    argv: &[String],
+    cwd: PathBuf,
+    entorno: Option<Vec<(String, String)>>,
+) -> Result<(), String> {
+    let intent = intent_de_invocacion(argv, cwd, entorno);
+
+    let state = app.state::<AppState>();
+    let n = state
+        .next_window
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let label = format!("term-{n}");
+
+    {
+        let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.insert(label.clone(), intent);
+    }
+
+    let construccion =
+        tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("Vasak Terminal")
+            .inner_size(800.0, 600.0)
+            .decorations(false)
+            .transparent(true)
+            .build();
+
+    if let Err(error) = construccion {
+        // Sin ventana no hay quién reclame la intención: no dejarla colgada en el
+        // mapa ocupando el label.
+        {
+            let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.remove(&label);
+        }
+        let mensaje = format!("no se pudo abrir la ventana nueva: {error}");
+        eprintln!("[vasak-terminal] {mensaje}");
+        return Err(mensaje);
+    }
+
+    Ok(())
+}
+
 pub fn run(invocacion: Invocacion) {
     let Invocacion {
         overlay: is_overlay,
@@ -201,15 +308,29 @@ pub fn run(invocacion: Invocacion) {
         None
     };
 
+    // La ventana inicial es `main`; su intención de lanzamiento sale de esta
+    // primera invocación. Las ventanas que abra una segunda invocación se siembran
+    // en el callback de instancia única, cada una keyada por su propio label.
+    let mut launch = HashMap::new();
+    launch.insert(
+        "main".to_string(),
+        LaunchIntent {
+            program: comando,
+            startup_command,
+            startup_claim: None,
+            cwd: env::current_dir().ok(),
+            // La ventana inicial ya corre en el entorno de su propio lanzador: no
+            // hay nada que forwardear.
+            env: None,
+        },
+    );
+
     let mut builder = tauri::Builder::default()
         .manage(AppState {
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
-            startup_command_state: Arc::new(AsyncMutex::new(StartupCommandState {
-                command: startup_command,
-                claim: None,
-            })),
+            launch: std::sync::Mutex::new(launch),
             is_overlay,
-            comando: Arc::new(AsyncMutex::new(comando)),
+            next_window: std::sync::atomic::AtomicU32::new(1),
         })
         .invoke_handler(tauri::generate_handler![
             async_write_to_pty,
@@ -240,17 +361,31 @@ pub fn run(invocacion: Invocacion) {
             locales_dir(),
         ));
 
-    if is_overlay {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let is_overlay_request = argv.iter().any(|a| a == "--overlay");
-            if is_overlay_request {
-                let _ = crate::commands::show_overlay();
-                if let Some(window) = app.get_webview_window("main") {
-                    window.emit("vterminal:toggle-overlay", ()).ok();
-                }
-            }
-        }));
+    // Instancia única **siempre**, después del diario (que instala el gancho de
+    // pánico): una segunda invocación no levanta otro backend. En modo normal crea
+    // una ventana nueva reusando este proceso; en overlay mantiene el toggle del
+    // desplegable. Antes vivía dentro del `if is_overlay`, y por eso la terminal
+    // normal levantaba un proceso entero por ventana.
+    //
+    // Implementación propia (ver `instancia_unica`): forwardea el entorno de quien
+    // invocó además de `argv` y `cwd`, cosa que el plugin de Tauri no hace, para
+    // que un `-e` de una ventana nueva corra con el PATH y la configuración de su
+    // lanzador y no con los del backend residente.
+    builder = builder.plugin(crate::instancia_unica::init());
 
+    // Cerrar una ventana cierra sus sesiones, pero no el backend: las demás
+    // ventanas siguen. El botón del sistema no pasa por el store del frontend,
+    // así que el cierre por label de la ventana vive en el backend.
+    builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            crate::commands::close_sessions_for_window(
+                window.app_handle(),
+                window.label().to_string(),
+            );
+        }
+    });
+
+    if is_overlay {
         builder = builder.setup(|app| {
             let window = app
                 .get_webview_window("main")
@@ -351,4 +486,156 @@ pub fn run(invocacion: Invocacion) {
     builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Directorio temporal propio (no hay `tempfile`): único por prueba y proceso.
+    struct Temporal(PathBuf);
+
+    impl Temporal {
+        fn nuevo(nombre: &str) -> Self {
+            let ruta =
+                env::temp_dir().join(format!("vasak-terminal-{nombre}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&ruta);
+            fs::create_dir_all(&ruta).unwrap();
+            Temporal(ruta)
+        }
+    }
+
+    impl Drop for Temporal {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn args(valores: &[&str]) -> Vec<String> {
+        valores.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn un_directorio_relativo_se_resuelve_contra_la_base_y_no_contra_el_cwd_del_proceso() {
+        let tmp = Temporal::nuevo("relativo");
+        fs::create_dir_all(tmp.0.join("proyecto")).unwrap();
+
+        let comando = startup_command_de(&args(&["proyecto"]), &tmp.0);
+
+        let esperado = format!("cd '{}'\n", tmp.0.join("proyecto").to_string_lossy());
+        assert_eq!(comando, Some(esperado));
+    }
+
+    #[test]
+    fn un_directorio_absoluto_no_se_toca_aunque_la_base_sea_otra() {
+        let tmp = Temporal::nuevo("absoluto");
+        let otra_base = Temporal::nuevo("otra-base");
+
+        let comando = startup_command_de(&args(&[&tmp.0.to_string_lossy()]), &otra_base.0);
+
+        assert_eq!(comando, Some(format!("cd '{}'\n", tmp.0.to_string_lossy())));
+    }
+
+    #[test]
+    fn un_guion_sh_se_corre_con_su_interprete() {
+        let tmp = Temporal::nuevo("guion");
+        fs::write(tmp.0.join("hola.sh"), "echo hola\n").unwrap();
+
+        let comando = startup_command_de(&args(&["hola.sh"]), &tmp.0).unwrap();
+
+        let ruta = tmp.0.join("hola.sh");
+        assert_eq!(comando, format!("sh '{}'\n", ruta.to_string_lossy()));
+    }
+
+    #[test]
+    fn una_ruta_inexistente_no_da_comando_de_arranque() {
+        let tmp = Temporal::nuevo("inexistente");
+
+        assert_eq!(startup_command_de(&args(&["no-existe"]), &tmp.0), None);
+        assert_eq!(startup_command_de(&[], &tmp.0), None);
+    }
+
+    #[test]
+    fn el_primer_argumento_que_existe_decide() {
+        let tmp = Temporal::nuevo("primero");
+        fs::create_dir_all(tmp.0.join("a")).unwrap();
+
+        let comando = startup_command_de(&args(&["--flag", "a"]), &tmp.0);
+
+        assert_eq!(
+            comando,
+            Some(format!("cd '{}'\n", tmp.0.join("a").to_string_lossy()))
+        );
+    }
+
+    fn entorno_con_path(path: &str) -> Option<Vec<(String, String)>> {
+        Some(vec![("PATH".to_string(), path.to_string())])
+    }
+
+    #[test]
+    fn con_e_y_un_programa_del_path_forwardeado_no_hay_comando_de_arranque() {
+        let tmp = Temporal::nuevo("intent-con-e");
+        let entorno = entorno_con_path("/usr/bin:/bin");
+
+        let intent = intent_de_invocacion(
+            &args(&["vasak-terminal", "-e", "sh"]),
+            tmp.0.clone(),
+            entorno.clone(),
+        );
+
+        assert_eq!(intent.program, Some(vec!["sh".to_string()]));
+        assert_eq!(intent.startup_command, None);
+        assert_eq!(intent.startup_claim, None);
+        assert_eq!(intent.env, entorno);
+        assert_eq!(intent.cwd, Some(tmp.0.clone()));
+    }
+
+    #[test]
+    fn sin_e_un_directorio_suelto_arma_el_comando_de_arranque() {
+        let tmp = Temporal::nuevo("intent-sin-e");
+        fs::create_dir_all(tmp.0.join("proyecto")).unwrap();
+        let entorno = entorno_con_path("/usr/bin:/bin");
+
+        let intent = intent_de_invocacion(
+            &args(&["vasak-terminal", "proyecto"]),
+            tmp.0.clone(),
+            entorno,
+        );
+
+        assert_eq!(intent.program, None);
+        assert_eq!(
+            intent.startup_command,
+            Some(format!(
+                "cd '{}'\n",
+                tmp.0.join("proyecto").to_string_lossy()
+            ))
+        );
+        assert_eq!(intent.cwd, Some(tmp.0.clone()));
+    }
+
+    #[test]
+    fn sin_entorno_forwardeado_usa_el_path_del_proceso_y_deja_env_vacio() {
+        let tmp = Temporal::nuevo("intent-sin-entorno");
+        fs::create_dir_all(tmp.0.join("carpeta")).unwrap();
+
+        let intent =
+            intent_de_invocacion(&args(&["vasak-terminal", "carpeta"]), tmp.0.clone(), None);
+
+        assert_eq!(intent.env, None);
+        assert_eq!(intent.program, None);
+        assert!(intent.startup_command.is_some());
+        assert_eq!(intent.cwd, Some(tmp.0.clone()));
+    }
+
+    #[test]
+    fn un_argv_sin_argumentos_no_pide_programa_ni_comando_de_arranque() {
+        let tmp = Temporal::nuevo("intent-argv-vacio");
+
+        let intent = intent_de_invocacion(&args(&["vasak-terminal"]), tmp.0.clone(), None);
+
+        assert_eq!(intent.program, None);
+        assert_eq!(intent.startup_command, None);
+        assert_eq!(intent.env, None);
+    }
 }

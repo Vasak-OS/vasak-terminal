@@ -11,7 +11,7 @@ use std::{
 };
 
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::structs::{AppState, TerminalSession};
 
@@ -43,6 +43,7 @@ fn create_terminal_session(rows: u16, cols: u16) -> Result<Arc<TerminalSession>,
         shell_pid: tauri::async_runtime::Mutex::new(None),
         output: std::sync::Mutex::new(None),
         vivo: std::sync::atomic::AtomicBool::new(true),
+        window_label: std::sync::Mutex::new(None),
     }))
 }
 
@@ -270,6 +271,19 @@ pub async fn async_create_shell(
     let label = webview.label().to_string();
     let session = get_or_create_session(&state, session_id, rows, cols).await?;
 
+    // La sesión queda a nombre de su ventana, para poder cerrarla cuando esa
+    // ventana se destruya sin tocar las de las otras. Se fija una vez: un
+    // remontaje de la vista reusa la misma sesión y el mismo dueño.
+    {
+        let mut duena = session
+            .window_label
+            .lock()
+            .unwrap_or_else(|envenenado| envenenado.into_inner());
+        if duena.is_none() {
+            *duena = Some(label.clone());
+        }
+    }
+
     // El canal se guarda antes de arrancar la shell, así que no hay ventana por
     // la que se pueda perder la primera salida. Antes esto dependía de que el
     // frontend se suscribiera a los eventos primero.
@@ -293,17 +307,19 @@ pub async fn async_create_shell(
         *shell_started = true;
     }
 
-    // El programa que pidió `-e`, si lo pidió. Se **copia** y no se saca: se
-    // borra recién cuando arrancó de verdad.
-    //
-    // Sacarlo acá lo perdía en cuanto un intento fallaba. `get_or_create_session`
-    // devuelve la misma sesión después de un fallo y `shell_started` vuelve a
-    // `false`, así que el frontend puede reintentar — y ese reintento entraba por
-    // la rama sin comando y abría **una shell en lugar del programa pedido**,
-    // que es exactamente el silencio que este camino trata de evitar.
-    let pedido = {
-        let mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.get(&label).and_then(|intent| intent.program.clone())
+    // El programa que pidió `-e`, si lo pidió. Se **saca** (no se copia): así dos
+    // pestañas que arrancan a la vez en la misma ventana no corren las dos el
+    // mismo `-e`. Si el arranque falla, se devuelve a la intención más abajo, para
+    // que el reintento del frontend lo vuelva a encontrar en lugar de caer a la
+    // rama sin comando y abrir **una shell en lugar del programa pedido**. El
+    // `cwd` de la ventana se **lee** y no se saca: vale para cada pestaña que
+    // abra, y manda dónde arranca la shell.
+    let (pedido, cwd) = {
+        let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+        match mapa.get_mut(&label) {
+            Some(intent) => (intent.program.take(), intent.cwd.clone()),
+            None => (None, None),
+        }
     };
 
     // Qué se va a correr, en orden de preferencia. Cada candidato es un `argv`
@@ -314,8 +330,8 @@ pub async fn async_create_shell(
     // Con `-e` hay un solo candidato y no hay respaldo. Caer a la shell cuando
     // el programa no se puede ejecutar sería lo peor de los dos mundos: la
     // ventana se abre, parece que funcionó, y lo que se pidió no corrió nunca.
-    let candidates: Vec<Vec<String>> = match pedido {
-        Some(argv) => vec![argv],
+    let candidates: Vec<Vec<String>> = match &pedido {
+        Some(argv) => vec![argv.clone()],
         None => {
             let mut shells: Vec<String> = Vec::new();
 
@@ -345,25 +361,25 @@ pub async fn async_create_shell(
         }
         cmd.env("TERM", "xterm-256color");
 
+        // Que la shell —y un `-e ./guion` relativo— arranque donde se invocó, no
+        // en el directorio del backend que ya estaba corriendo.
+        if let Some(dir) = &cwd {
+            cmd.cwd(dir);
+        }
+
         let generado = {
             let par = session.pty_pair.lock().await;
             let Some(par) = par.as_ref() else {
+                restaurar_programa(&state, &label, &pedido);
                 return Err("La sesión ya se cerró".to_string());
             };
             par.slave.spawn_command(cmd)
         };
         match generado {
             Ok(mut child) => {
-                // Arrancó: recién ahora deja de estar pendiente, así la pestaña
-                // siguiente de esta misma ventana recibe su shell y no otra
-                // copia del programa.
-                {
-                    let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(intent) = mapa.get_mut(&label) {
-                        intent.program = None;
-                    }
-                }
-
+                // Arrancó de verdad. El programa ya se sacó de la intención al
+                // leerlo, así que no hay nada que limpiar y la pestaña siguiente
+                // de esta ventana recibe su shell y no otra copia del programa.
                 let pid = child.process_id();
                 if let Some(shell_pid) = pid {
                     let mut session_shell_pid = session.shell_pid.lock().await;
@@ -387,10 +403,30 @@ pub async fn async_create_shell(
     let mut shell_started = session.shell_started.lock().await;
     *shell_started = false;
 
+    // Falló todo: devolver el programa a la ventana para que el reintento del
+    // frontend lo encuentre y no abra una shell pelada en su lugar.
+    restaurar_programa(&state, &label, &pedido);
+
     Err(format!(
         "No se pudo arrancar la sesión. Intentos: {}",
         spawn_errors.join(" | ")
     ))
+}
+
+/// Devuelve a la ventana el programa que se sacó para arrancar, cuando el
+/// arranque falló: así el reintento del frontend lo vuelve a encontrar en lugar
+/// de abrir una shell pelada. No pisa un programa que una invocación posterior
+/// haya sembrado mientras tanto.
+fn restaurar_programa(state: &AppState, label: &str, pedido: &Option<Vec<String>>) {
+    let Some(argv) = pedido else {
+        return;
+    };
+    let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(intent) = mapa.get_mut(label) {
+        if intent.program.is_none() {
+            intent.program = Some(argv.clone());
+        }
+    }
 }
 
 #[tauri::command]
@@ -431,15 +467,16 @@ pub async fn async_resize_pty(
     resize_result.map_err(|err| err.to_string())
 }
 
-#[tauri::command]
-pub async fn async_close_shell(session_id: &str, state: State<'_, AppState>) -> Result<(), String> {
+/// Cierra una sesión: corta el lector, suelta el canal, manda SIGHUP al grupo de
+/// la shell y suelta el esclavo del PTY. Idempotente: si no está, no hace nada.
+async fn cerrar_sesion(state: &AppState, session_id: &str) {
     let sesion = {
         let mut sessions = state.sessions.lock().await;
         sessions.remove(session_id)
     };
 
     let Some(sesion) = sesion else {
-        return Ok(());
+        return;
     };
 
     // La bandera sola no alcanza: el lector está **ya** bloqueado en `read` y no
@@ -473,8 +510,49 @@ pub async fn async_close_shell(session_id: &str, state: State<'_, AppState>) -> 
     // y sus descriptores quedan retenidos por cada pestaña cerrada. Soltar el
     // par cierra el esclavo, el maestro devuelve 0 y el hilo termina.
     drop(sesion.pty_pair.lock().await.take());
+}
 
+#[tauri::command]
+pub async fn async_close_shell(session_id: &str, state: State<'_, AppState>) -> Result<(), String> {
+    cerrar_sesion(&state, session_id).await;
     Ok(())
+}
+
+/// Cierra las sesiones de una ventana cuando esa ventana se destruye, sin tocar
+/// las de las otras: el backend es compartido y sigue vivo. El botón de cerrar
+/// del sistema no pasa por el store del frontend, así que el cierre por label
+/// vive acá. En segundo plano: el evento de ventana no es `async`.
+pub fn close_sessions_for_window(app: &AppHandle, label: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+
+        let ids: Vec<String> = {
+            let sessions = state.sessions.lock().await;
+            sessions
+                .iter()
+                .filter(|(_, sesion)| {
+                    let duena = sesion
+                        .window_label
+                        .lock()
+                        .unwrap_or_else(|envenenado| envenenado.into_inner());
+                    duena.as_deref() == Some(label.as_str())
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+
+        for id in ids {
+            cerrar_sesion(&state, &id).await;
+        }
+
+        // La intención de la ventana ya no hace falta: se va con ella.
+        state
+            .launch
+            .lock()
+            .unwrap_or_else(|envenenado| envenenado.into_inner())
+            .remove(&label);
+    });
 }
 
 #[tauri::command]

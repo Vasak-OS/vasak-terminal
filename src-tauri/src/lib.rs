@@ -197,7 +197,9 @@ fn resolve_startup_command_from_args() -> Option<String> {
 pub fn abrir_ventana(app: &tauri::AppHandle, argv: &[String], cwd: PathBuf) {
     // `argv` llega con el nombre del programa de primero, igual que en `main`.
     let args = argv.get(1..).unwrap_or(&[]);
-    let inv = crate::argumentos::leer(args);
+    // Con el `cwd` de quien invocó: un `-e ./guion` suyo es relativo a ése, no al
+    // del backend que ya estaba corriendo.
+    let inv = crate::argumentos::leer_en(args, &cwd);
 
     // El comando de arranque sólo cuando no hay `-e`, igual que en la ventana
     // inicial: con `-e` el programa pedido es el único candidato.
@@ -221,6 +223,7 @@ pub fn abrir_ventana(app: &tauri::AppHandle, argv: &[String], cwd: PathBuf) {
                 program: inv.comando,
                 startup_command,
                 startup_claim: None,
+                cwd: Some(cwd),
             },
         );
     }
@@ -283,6 +286,7 @@ pub fn run(invocacion: Invocacion) {
             program: comando,
             startup_command,
             startup_claim: None,
+            cwd: env::current_dir().ok(),
         },
     );
 
@@ -328,7 +332,11 @@ pub fn run(invocacion: Invocacion) {
     // desplegable. Antes vivía dentro del `if is_overlay`, y por eso la terminal
     // normal levantaba un proceso entero por ventana.
     builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-        let pide_overlay = argv.iter().any(|a| a == "--overlay");
+        // `--overlay` se lee con el mismo parser que el resto: un `--overlay`
+        // después de un `-e` es del programa y no nuestro, así que no togglea la
+        // desplegable ni se traga el programa. El `any()` crudo ignoraba esa
+        // frontera que `argumentos::leer` respeta.
+        let pide_overlay = crate::argumentos::leer(argv.get(1..).unwrap_or(&[])).overlay;
         if app.state::<AppState>().is_overlay && pide_overlay {
             let _ = crate::commands::show_overlay();
             if let Some(window) = app.get_webview_window("main") {
@@ -338,6 +346,18 @@ pub fn run(invocacion: Invocacion) {
         }
         abrir_ventana(app, &argv, std::path::PathBuf::from(cwd));
     }));
+
+    // Cerrar una ventana cierra sus sesiones, pero no el backend: las demás
+    // ventanas siguen. El botón del sistema no pasa por el store del frontend,
+    // así que el cierre por label de la ventana vive en el backend.
+    builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            crate::commands::close_sessions_for_window(
+                window.app_handle(),
+                window.label().to_string(),
+            );
+        }
+    });
 
     if is_overlay {
         builder = builder.setup(|app| {

@@ -135,3 +135,89 @@ fn las_capabilities_cubren_las_ventanas_nuevas() {
          no pueden invocar comandos"
     );
 }
+
+#[test]
+fn el_programa_de_e_se_saca_de_la_intencion_y_se_restaura_si_falla() {
+    let commands = read_source("src/commands.rs");
+
+    let crear = cuerpo_de(&commands, "pub async fn async_create_shell");
+    assert!(
+        crear.contains(".program.take()"),
+        "el programa -e se saca (take) al leerlo: clonarlo deja que dos pestañas \
+         simultáneas corran el mismo programa"
+    );
+    assert!(
+        !crear.contains("program.clone()"),
+        "no se debe volver a clonar el programa de la intención"
+    );
+    assert!(
+        crear.contains("restaurar_programa("),
+        "los caminos de error deben devolver el programa a la intención"
+    );
+    assert!(
+        commands.contains("fn restaurar_programa"),
+        "falta la función que devuelve el programa a la intención"
+    );
+}
+
+#[test]
+fn la_shell_arranca_en_el_cwd_de_quien_invoco() {
+    let commands = read_source("src/commands.rs");
+
+    let crear = cuerpo_de(&commands, "pub async fn async_create_shell");
+    assert!(
+        crear.contains("cmd.cwd("),
+        "portable-pty no hereda el directorio: hay que aplicar cmd.cwd(..)"
+    );
+}
+
+#[test]
+fn el_overlay_de_la_segunda_invocacion_se_decide_con_el_parser() {
+    let lib = read_source("src/lib.rs");
+
+    assert!(
+        lib.contains("argumentos::leer(") && lib.contains(".overlay"),
+        "el callback de instancia única debe decidir el overlay con argumentos::leer"
+    );
+    assert!(
+        !lib.contains("any(|a| a == \"--overlay\")"),
+        "un `--overlay` después de `-e` es del programa: no se busca a pelo en argv"
+    );
+}
+
+#[test]
+fn cerrar_una_ventana_cierra_sus_sesiones_sin_matar_el_backend() {
+    let lib = read_source("src/lib.rs");
+    let commands = read_source("src/commands.rs");
+    let structs = read_source("src/structs.rs");
+
+    assert!(
+        lib.contains("on_window_event"),
+        "falta el manejador de eventos de ventana"
+    );
+    assert!(
+        lib.contains("WindowEvent::Destroyed"),
+        "las sesiones se cierran cuando la ventana se destruye"
+    );
+    assert!(
+        lib.contains("close_sessions_for_window"),
+        "el evento debe cerrar las sesiones de esa ventana"
+    );
+
+    let cierre = cuerpo_de(&commands, "pub fn close_sessions_for_window");
+    assert!(
+        cierre.contains("window_label"),
+        "el cierre filtra las sesiones por la ventana dueña, no cierra todas"
+    );
+
+    assert!(
+        structs.contains("pub window_label"),
+        "TerminalSession debe guardar su ventana dueña"
+    );
+
+    let crear = cuerpo_de(&commands, "pub async fn async_create_shell");
+    assert!(
+        crear.contains("window_label"),
+        "async_create_shell debe registrar la ventana dueña de la sesión"
+    );
+}

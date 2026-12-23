@@ -56,6 +56,15 @@ pub fn leer(args: &[String]) -> Invocacion {
     leer_con(args, |programa| esta_disponible(programa, &rutas))
 }
 
+/// Lo mismo, resolviendo un `-e` relativo contra `base` —el `cwd` de quien
+/// invocó— y no contra el del proceso. Para las ventanas que abre una segunda
+/// invocación, que llega con su propio directorio.
+pub fn leer_en(args: &[String], base: &Path) -> Invocacion {
+    let rutas = rutas_del_entorno();
+
+    leer_con(args, |programa| esta_disponible_en(programa, &rutas, base))
+}
+
 /// Lo mismo, diciéndole cómo se comprueba que un programa exista.
 ///
 /// Por parámetro para poder probarlo: con el disco de verdad, la prueba diría
@@ -119,10 +128,27 @@ fn comando_de(resto: &[String], existe: impl Fn(&str) -> bool) -> Option<Vec<Str
 /// equipo, la prueba diría cosas distintas según qué tenga instalado quien la
 /// corra.
 pub fn esta_disponible(programa: &str, rutas: &[PathBuf]) -> bool {
+    esta_disponible_en(
+        programa,
+        rutas,
+        &std::env::current_dir().unwrap_or_default(),
+    )
+}
+
+/// Lo mismo, pero resolviendo un camino relativo contra `base` y no contra el
+/// `cwd` del proceso. Importa para una segunda invocación: trae su propio `cwd`,
+/// y un `-e ./guion` suyo es relativo a ése, no al del backend que ya corría.
+pub fn esta_disponible_en(programa: &str, rutas: &[PathBuf], base: &Path) -> bool {
     // Con una barra es un camino, y el PATH no interviene — igual que en la
-    // shell.
+    // shell. Si es relativo, se cuelga de `base`.
     if programa.contains('/') {
-        return es_ejecutable(Path::new(programa));
+        let ruta = Path::new(programa);
+        let resuelta = if ruta.is_absolute() {
+            ruta.to_path_buf()
+        } else {
+            base.join(ruta)
+        };
+        return es_ejecutable(&resuelta);
     }
 
     rutas.iter().any(|ruta| es_ejecutable(&ruta.join(programa)))
@@ -327,5 +353,54 @@ mod pruebas {
         // directorio que se resuelve aparte. Acá tiene que salir `None` para
         // que ese camino siga existiendo.
         assert_eq!(leer_de(&["/home/alguien/guion.sh"]).comando, None);
+    }
+
+    #[test]
+    fn un_relativo_con_barra_se_resuelve_contra_la_base_y_no_contra_el_cwd() {
+        let base = un_directorio_con("mi-herramienta", "otro");
+
+        assert!(esta_disponible_en("./mi-herramienta", &[], &base));
+        assert!(esta_disponible_en("mi-herramienta", &[base.clone()], &base));
+    }
+
+    #[test]
+    fn un_relativo_no_se_encuentra_con_otra_base() {
+        let con_el_programa = un_directorio_con("solo-aca", "otro");
+        let sin_el_programa = un_directorio_con("otro-nombre", "otro");
+
+        assert!(esta_disponible_en("./solo-aca", &[], &con_el_programa));
+        assert!(!esta_disponible_en("./solo-aca", &[], &sin_el_programa));
+    }
+
+    #[test]
+    fn un_camino_absoluto_no_depende_de_la_base() {
+        let dir = un_directorio_con("absoluto", "otro");
+        let otra_base = un_directorio_con("ajeno", "otro");
+        let completo = dir.join("absoluto");
+
+        assert!(esta_disponible_en(
+            completo.to_str().unwrap(),
+            &[],
+            &otra_base
+        ));
+    }
+
+    #[test]
+    fn leer_en_desambigua_un_token_con_espacios_usando_la_base() {
+        let base = un_directorio_con("x y", "otro");
+        let args = vec!["-e".to_string(), "./x y".to_string()];
+
+        // Existe en `base` como un solo ejecutable: no se parte en dos.
+        assert_eq!(
+            leer_en(&args, &base).comando,
+            Some(vec!["./x y".to_string()])
+        );
+
+        // Con otra base no existe: se lo trata como una línea escrita a mano.
+        let otra = un_directorio_con("nada", "otro");
+        assert_eq!(
+            leer_en(&args, &otra).comando,
+            Some(vec!["./x".to_string(), "y".to_string()])
+        );
     }
 }

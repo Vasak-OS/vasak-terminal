@@ -2,6 +2,7 @@ use portable_pty::PtyPair;
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    path::PathBuf,
     sync::{atomic::AtomicU32, Arc, Mutex},
 };
 use tauri::{async_runtime::Mutex as AsyncMutex, ipc::Channel, ipc::InvokeResponseBody};
@@ -33,6 +34,10 @@ pub struct TerminalSession {
     /// `Mutex` común y no el asíncrono: el lector es un hilo bloqueante y no
     /// puede esperar en un `await`.
     pub output: Mutex<Option<Channel<InvokeResponseBody>>>,
+    /// La ventana (su label) dueña de esta sesión. Se registra al crear la shell
+    /// para cerrar las sesiones de una ventana cuando esa ventana se destruye,
+    /// sin tocar las de las demás —el backend sobrevive a la ventana—.
+    pub window_label: Mutex<Option<String>>,
 }
 
 /// La intención de lanzamiento de **una** ventana: lo que pidió el `argv` que la
@@ -51,6 +56,10 @@ pub struct LaunchIntent {
     pub startup_command: Option<String>,
     /// Qué pestaña reclamó el comando de arranque de esta ventana.
     pub startup_claim: Option<String>,
+    /// El `cwd` de quien invocó. `portable-pty` no hereda el directorio, así que
+    /// la shell de la ventana arranca acá, y un `-e` relativo se resuelve contra
+    /// él y no contra el del proceso que ya estaba corriendo.
+    pub cwd: Option<PathBuf>,
 }
 
 pub struct AppState {

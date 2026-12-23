@@ -388,3 +388,108 @@ fn cerrar_el_shell_comprueba_la_propiedad_antes_de_cerrar_la_sesion() {
         "el error de propiedad debe cortar antes de cerrar (operador `?`)"
     );
 }
+
+#[test]
+fn el_sighup_al_grupo_sale_solo_si_el_pid_sigue_siendo_hijo_nuestro() {
+    let commands = read_source("src/commands.rs");
+
+    let cierre = cuerpo_de(&commands, "async fn cerrar_sesion_de");
+    let chequeo = cierre
+        .find("es_hijo_nuestro(")
+        .expect("cerrar_sesion_de debe comprobar es_hijo_nuestro antes del SIGHUP");
+    let kill = cierre
+        .find("libc::kill(")
+        .expect("cerrar_sesion_de debe mandar el SIGHUP al grupo");
+    assert!(
+        chequeo < kill,
+        "el libc::kill debe ir guardado por es_hijo_nuestro: un PID reusado por el \
+         kernel recibiría el SIGHUP de un proceso ajeno"
+    );
+    assert_eq!(
+        cierre.matches("libc::kill(").count(),
+        1,
+        "no debe haber otro kill sin guardar"
+    );
+
+    let hijo = cuerpo_de(&commands, "fn es_hijo_nuestro");
+    assert!(
+        hijo.contains("std::process::id()") && hijo.contains("ppid_de_stat("),
+        "es_hijo_nuestro compara el PPID de /proc/<pid>/stat con el pid propio"
+    );
+}
+
+#[test]
+fn cerrar_sesion_delega_en_cerrar_sesion_de_sin_otro_kill() {
+    let commands = read_source("src/commands.rs");
+
+    let cierre = cuerpo_de(&commands, "async fn cerrar_sesion(");
+    assert!(
+        cierre.contains("cerrar_sesion_de("),
+        "cerrar_sesion debe cerrar con cerrar_sesion_de"
+    );
+    assert!(
+        !cierre.contains("libc::kill"),
+        "el SIGHUP vive sólo en cerrar_sesion_de, que lo guarda por PPID"
+    );
+}
+
+#[test]
+fn el_cierre_por_ventana_saca_del_mapa_y_cierra_esas_mismas_sesiones() {
+    let commands = read_source("src/commands.rs");
+
+    let cierre = cuerpo_de(&commands, "pub fn close_sessions_for_window");
+    assert!(
+        cierre.contains("sessions.remove("),
+        "debe sacar del mapa, bajo el mismo lock, las sesiones de la ventana"
+    );
+    assert!(
+        cierre.contains("cerrar_sesion_de("),
+        "debe cerrar las instancias ya sacadas del mapa"
+    );
+    assert!(
+        !cierre.contains("cerrar_sesion("),
+        "no debe volver a buscar por id: un id reusado cerraría la sesión de otra ventana"
+    );
+    assert!(
+        cierre.contains("es_duena("),
+        "el filtro es por ventana dueña"
+    );
+}
+
+#[test]
+fn el_overlay_solo_se_controla_desde_la_ventana_main() {
+    let commands = read_source("src/commands.rs");
+
+    for firma in ["pub fn show_overlay(", "pub fn hide_overlay("] {
+        let cuerpo = cuerpo_de(&commands, firma);
+        assert!(
+            cuerpo.contains("webview: tauri::WebviewWindow"),
+            "{firma} debe recibir la webview que invoca"
+        );
+        assert!(
+            cuerpo.contains("exigir_ventana_overlay("),
+            "{firma} debe pasar por exigir_ventana_overlay"
+        );
+    }
+
+    let exigir = cuerpo_de(&commands, "fn exigir_ventana_overlay");
+    assert!(
+        exigir.contains("label()") && exigir.contains("\"main\""),
+        "exigir_ventana_overlay compara el label con `main`"
+    );
+    assert!(exigir.contains("Err("), "otra ventana recibe un error");
+}
+
+#[test]
+fn la_segunda_invocacion_llama_al_overlay_interno_y_no_al_comando() {
+    let lib = read_source("src/lib.rs");
+
+    assert!(
+        lib.contains("commands::mostrar_overlay()"),
+        "el callback de instancia única debe usar la función interna"
+    );
+    assert!(
+        !lib.contains("commands::show_overlay("),
+        "el comando exige una webview; el callback no tiene ninguna"
+    );
+}

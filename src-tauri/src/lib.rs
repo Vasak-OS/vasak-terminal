@@ -338,7 +338,7 @@ pub fn run(invocacion: Invocacion) {
         // frontera que `argumentos::leer` respeta.
         let pide_overlay = crate::argumentos::leer(argv.get(1..).unwrap_or(&[])).overlay;
         if app.state::<AppState>().is_overlay && pide_overlay {
-            let _ = crate::commands::show_overlay();
+            let _ = crate::commands::mostrar_overlay();
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.emit("vterminal:toggle-overlay", ());
             }

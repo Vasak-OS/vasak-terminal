@@ -566,18 +566,31 @@ pub async fn async_resize_pty(
     resize_result.map_err(|err| err.to_string())
 }
 
-/// Cierra una sesión: corta el lector, suelta el canal, manda SIGHUP al grupo de
-/// la shell y suelta el esclavo del PTY. Idempotente: si no está, no hace nada.
-async fn cerrar_sesion(state: &AppState, session_id: &str) {
-    let sesion = {
-        let mut sessions = state.sessions.lock().await;
-        sessions.remove(session_id)
-    };
+/// ¿El PID sigue siendo un hijo de este backend? Lee `/proc/<pid>/stat` y
+/// compara el PPID con el nuestro. Evita mandarle SIGHUP a un número que ya murió
+/// y que el kernel pudo reusar para un proceso ajeno al terminal.
+fn es_hijo_nuestro(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(contenido) => ppid_de_stat(&contenido) == Some(std::process::id()),
+        // Si ya no está en /proc, murió y fue cosechado: nada que señalar.
+        Err(_) => false,
+    }
+}
 
-    let Some(sesion) = sesion else {
-        return;
-    };
+/// El PPID —4º campo— de una línea de `/proc/<pid>/stat`. El 2º campo, `comm`, va
+/// entre paréntesis y puede traer espacios o paréntesis, así que se parte después
+/// del último `)`: a partir de ahí quedan `state ppid …` separados por espacios.
+fn ppid_de_stat(contenido: &str) -> Option<u32> {
+    let resto = contenido.rsplit_once(')')?.1;
+    let mut campos = resto.split_whitespace();
+    campos.next()?; // state
+    campos.next()?.parse().ok()
+}
 
+/// Cierra una sesión ya sacada del mapa: corta el lector, suelta el canal, manda
+/// SIGHUP al grupo de la shell —si todavía es hija nuestra— y suelta el esclavo
+/// del PTY.
+async fn cerrar_sesion_de(sesion: &Arc<TerminalSession>) {
     // La bandera sola no alcanza: el lector está **ya** bloqueado en `read` y no
     // la consulta hasta que esa lectura devuelva. Sirve para que no arranque una
     // vuelta más, no para despertarlo.
@@ -592,11 +605,15 @@ async fn cerrar_sesion(state: &AppState, session_id: &str) {
     }
 
     // Termina la shell y lo que esté corriendo dentro. Al grupo entero y no sólo
-    // al líder: un editor o un `tail -f` también tienen que irse.
+    // al líder: un editor o un `tail -f` también tienen que irse. Sólo si el PID
+    // sigue siendo nuestro hijo: si ya murió y el kernel reusó el número, el
+    // SIGHUP caería sobre un grupo ajeno.
     if let Some(pid) = *sesion.shell_pid.lock().await {
-        // SAFETY: `pid` salió de `process_id()` de este mismo proceso hijo.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGHUP);
+        if es_hijo_nuestro(pid) {
+            // SAFETY: `pid` salió de `process_id()` de este mismo proceso hijo.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGHUP);
+            }
         }
     }
 
@@ -609,6 +626,21 @@ async fn cerrar_sesion(state: &AppState, session_id: &str) {
     // y sus descriptores quedan retenidos por cada pestaña cerrada. Soltar el
     // par cierra el esclavo, el maestro devuelve 0 y el hilo termina.
     drop(sesion.pty_pair.lock().await.take());
+}
+
+/// Saca una sesión del mapa por id y la cierra. Idempotente: si no está, no hace
+/// nada.
+async fn cerrar_sesion(state: &AppState, session_id: &str) {
+    let sesion = {
+        let mut sessions = state.sessions.lock().await;
+        sessions.remove(session_id)
+    };
+
+    let Some(sesion) = sesion else {
+        return;
+    };
+
+    cerrar_sesion_de(&sesion).await;
 }
 
 #[tauri::command]
@@ -634,23 +666,28 @@ pub fn close_sessions_for_window(app: &AppHandle, label: String) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
 
-        let ids: Vec<String> = {
-            let sessions = state.sessions.lock().await;
-            sessions
+        // Saca del mapa, bajo un solo lock, exactamente las sesiones de esta
+        // ventana, y cierra esas mismas instancias. Al no volver a buscar por id
+        // tras soltar el lock, una invocación que reusara un id entre el filtro y
+        // el cierre no haría que cerráramos la sesión de otra ventana.
+        let suyas: Vec<Arc<TerminalSession>> = {
+            let mut sessions = state.sessions.lock().await;
+            let ids: Vec<String> = sessions
                 .iter()
                 .filter(|(_, sesion)| {
                     let duena = sesion
                         .window_label
                         .lock()
                         .unwrap_or_else(|envenenado| envenenado.into_inner());
-                    duena.as_deref() == Some(label.as_str())
+                    es_duena(&duena, &label)
                 })
                 .map(|(id, _)| id.clone())
-                .collect()
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
         };
 
-        for id in ids {
-            cerrar_sesion(&state, &id).await;
+        for sesion in &suyas {
+            cerrar_sesion_de(sesion).await;
         }
 
         // La intención de la ventana ya no hace falta: se va con ella.
@@ -764,7 +801,30 @@ pub fn is_overlay_mode(webview: tauri::WebviewWindow, state: tauri::State<'_, Ap
 }
 
 #[tauri::command]
-pub fn show_overlay() -> Result<(), String> {
+pub fn show_overlay(webview: tauri::WebviewWindow) -> Result<(), String> {
+    exigir_ventana_overlay(&webview)?;
+    mostrar_overlay()
+}
+
+#[tauri::command]
+pub fn hide_overlay(webview: tauri::WebviewWindow) -> Result<(), String> {
+    exigir_ventana_overlay(&webview)?;
+    ocultar_overlay()
+}
+
+/// Sólo la ventana `main` del proceso overlay controla el desplegable; una
+/// `term-*` normal hospedada por ese mismo proceso no lo togglea. Los comandos
+/// `show_overlay`/`hide_overlay` resuelven sobre el único overlay del proceso
+/// (el `thread_local` `OVERLAY_WIN`), así que sin este filtro cualquier webview
+/// podría mostrarlo u ocultarlo.
+fn exigir_ventana_overlay(webview: &tauri::WebviewWindow) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Sólo la ventana principal controla el overlay".to_string());
+    }
+    Ok(())
+}
+
+pub fn mostrar_overlay() -> Result<(), String> {
     OVERLAY_WIN.with(|win| {
         win.borrow()
             .as_ref()
@@ -773,8 +833,7 @@ pub fn show_overlay() -> Result<(), String> {
     })
 }
 
-#[tauri::command]
-pub fn hide_overlay() -> Result<(), String> {
+pub fn ocultar_overlay() -> Result<(), String> {
     OVERLAY_WIN.with(|win| {
         win.borrow()
             .as_ref()
@@ -1065,5 +1124,50 @@ mod tests_es_duena {
     fn una_sesion_sin_duena_no_es_de_nadie() {
         assert!(!es_duena(&None, "main"));
         assert!(!es_duena(&None, ""));
+    }
+}
+
+#[cfg(test)]
+mod tests_ppid_de_stat {
+    use super::ppid_de_stat;
+
+    #[test]
+    fn una_linea_normal_devuelve_el_ppid() {
+        let linea = "12345 (bash) S 100 12345 12345 34816 12345 4194304 1 2 3 4";
+        assert_eq!(ppid_de_stat(linea), Some(100));
+    }
+
+    #[test]
+    fn un_comm_con_espacios_y_parentesis_no_corre_los_campos() {
+        let linea = "42 (my (weird) proc) S 7 42 42 0 -1 4194304";
+        assert_eq!(ppid_de_stat(linea), Some(7));
+    }
+
+    #[test]
+    fn un_comm_que_imita_otro_stat_no_engana() {
+        let linea = "42 (x) S 999 1 1 (y) S 5 0) R 7 42";
+        // El último `)` manda: después queda `R 7 ...`.
+        assert_eq!(ppid_de_stat(linea), Some(7));
+    }
+
+    #[test]
+    fn la_entrada_vacia_no_tiene_ppid() {
+        assert_eq!(ppid_de_stat(""), None);
+    }
+
+    #[test]
+    fn una_linea_sin_parentesis_no_tiene_ppid() {
+        assert_eq!(ppid_de_stat("12345 bash S 100"), None);
+    }
+
+    #[test]
+    fn una_linea_sin_campos_suficientes_no_tiene_ppid() {
+        assert_eq!(ppid_de_stat("1 (bash)"), None);
+        assert_eq!(ppid_de_stat("1 (bash) S"), None);
+    }
+
+    #[test]
+    fn un_ppid_que_no_es_numero_no_tiene_ppid() {
+        assert_eq!(ppid_de_stat("1 (bash) S abc 1"), None);
     }
 }

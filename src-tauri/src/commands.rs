@@ -15,7 +15,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::structs::{AppState, TerminalSession};
 
-fn create_terminal_session(rows: u16, cols: u16) -> Result<Arc<TerminalSession>, String> {
+fn create_terminal_session(
+    rows: u16,
+    cols: u16,
+    window_label: String,
+) -> Result<Arc<TerminalSession>, String> {
     let pty_pair = native_pty_system()
         .openpty(PtySize {
             rows: rows.max(1),
@@ -43,7 +47,7 @@ fn create_terminal_session(rows: u16, cols: u16) -> Result<Arc<TerminalSession>,
         shell_pid: tauri::async_runtime::Mutex::new(None),
         output: std::sync::Mutex::new(None),
         vivo: std::sync::atomic::AtomicBool::new(true),
-        window_label: std::sync::Mutex::new(None),
+        window_label: std::sync::Mutex::new(Some(window_label)),
     }))
 }
 
@@ -232,6 +236,7 @@ async fn get_or_create_session(
     session_id: &str,
     rows: u16,
     cols: u16,
+    window_label: &str,
 ) -> Result<Arc<TerminalSession>, String> {
     let mut sessions = state.sessions.lock().await;
 
@@ -239,7 +244,11 @@ async fn get_or_create_session(
         return Ok(Arc::clone(session));
     }
 
-    let new_session = create_terminal_session(rows, cols)?;
+    // La sesión nace ya a nombre de su ventana, bajo este mismo candado con que
+    // se inserta: así nunca está en el mapa sin dueño, y el cierre de la ventana
+    // —que mira `window_label`— no puede saltearla por una carrera entre crearla
+    // y asignarle el label.
+    let new_session = create_terminal_session(rows, cols, window_label.to_string())?;
     sessions.insert(session_id.to_string(), Arc::clone(&new_session));
     Ok(new_session)
 }
@@ -269,19 +278,18 @@ pub async fn async_create_shell(
     // Qué ventana pide la shell: su programa `-e` y su comando de arranque viven
     // keyados por este label, no en un estado global del proceso.
     let label = webview.label().to_string();
-    let session = get_or_create_session(&state, session_id, rows, cols).await?;
+    // La sesión queda a nombre de su ventana al construirla (ver
+    // `get_or_create_session`), no en un paso posterior: si se asignara después,
+    // una limpieza de la ventana que corriera en el medio la vería sin dueño y la
+    // saltearía, y la shell quedaría viva sin ventana.
+    let session = get_or_create_session(&state, session_id, rows, cols, &label).await?;
 
-    // La sesión queda a nombre de su ventana, para poder cerrarla cuando esa
-    // ventana se destruya sin tocar las de las otras. Se fija una vez: un
-    // remontaje de la vista reusa la misma sesión y el mismo dueño.
-    {
-        let mut duena = session
-            .window_label
-            .lock()
-            .unwrap_or_else(|envenenado| envenenado.into_inner());
-        if duena.is_none() {
-            *duena = Some(label.clone());
-        }
+    // Y si la ventana ya se destruyó —su limpieza pudo correr entera antes de que
+    // la sesión entrara al mapa—, no se arranca nada: se cierra la sesión recién
+    // creada y se corta, para no dejar una shell sin ventana.
+    if app.get_webview_window(&label).is_none() {
+        cerrar_sesion(&state, session_id).await;
+        return Err("La ventana se cerró antes de arrancar la shell".to_string());
     }
 
     // El canal se guarda antes de arrancar la shell, así que no hay ventana por

@@ -215,9 +215,48 @@ fn cerrar_una_ventana_cierra_sus_sesiones_sin_matar_el_backend() {
         "TerminalSession debe guardar su ventana dueña"
     );
 
+    let crear_sesion = cuerpo_de(&commands, "fn create_terminal_session");
+    assert!(
+        crear_sesion.contains("window_label: String"),
+        "create_terminal_session debe recibir la ventana dueña de la sesión"
+    );
+    assert!(
+        crear_sesion.contains("Some(window_label)"),
+        "la sesión debe construirse ya con su ventana dueña"
+    );
+
+    let obtener = cuerpo_de(&commands, "async fn get_or_create_session");
+    assert!(
+        obtener.contains("window_label: &str"),
+        "get_or_create_session debe recibir la ventana dueña"
+    );
+    assert!(
+        obtener.contains("create_terminal_session(rows, cols, window_label"),
+        "get_or_create_session debe pasar la ventana dueña al construir la sesión"
+    );
+}
+
+#[test]
+fn no_se_arranca_una_shell_si_la_ventana_ya_se_cerro() {
+    let commands = read_source("src/commands.rs");
+
+    // La sesión nace con su label: no hay un paso posterior que la deje sin dueño
+    // en el mapa mientras corre la limpieza de la ventana.
+    let crear_sesion = cuerpo_de(&commands, "fn create_terminal_session");
+    assert!(
+        crear_sesion.contains("window_label: String")
+            && crear_sesion.contains("Some(window_label)"),
+        "la sesión debe nacer con su ventana dueña"
+    );
+
     let crear = cuerpo_de(&commands, "pub async fn async_create_shell");
     assert!(
-        crear.contains("window_label"),
-        "async_create_shell debe registrar la ventana dueña de la sesión"
+        crear.contains("app.get_webview_window(&label)") && crear.contains(".is_none()"),
+        "async_create_shell debe cortar si la ventana ya se destruyó antes de \
+         que la sesión entrara al mapa"
+    );
+    assert!(
+        crear.contains("cerrar_sesion("),
+        "al cortar, debe cerrar la sesión recién creada para no dejar una shell viva"
     );
 }

@@ -195,12 +195,15 @@ fn resolve_startup_command_from_args() -> Option<String> {
 /// en lugar de levantar otro proceso. Siembra la intención de lanzamiento de la
 /// ventana —su programa `-e` y su comando de arranque— keyada por el label antes
 /// de construirla, así la primera pestaña recibe lo suyo y no lo de otra ventana.
-pub fn abrir_ventana(
-    app: &tauri::AppHandle,
+/// Calcula la intención de lanzamiento de una ventana —qué PATH mirar, el programa
+/// `-e` y el comando de arranque— a partir de su `argv`, su `cwd` y el entorno
+/// forwardeado. Separada de `abrir_ventana` para poder probar la lógica sin
+/// construir una ventana de Tauri.
+fn intent_de_invocacion(
     argv: &[String],
     cwd: PathBuf,
     entorno: Option<Vec<(String, String)>>,
-) {
+) -> LaunchIntent {
     // `argv` llega con el nombre del programa de primero, igual que en `main`.
     let args = argv.get(1..).unwrap_or(&[]);
     // El PATH de quien invocó, forwardeado: desambiguar un `-e "x y"` y resolver
@@ -223,6 +226,23 @@ pub fn abrir_ventana(
         None
     };
 
+    LaunchIntent {
+        program: inv.comando,
+        startup_command,
+        startup_claim: None,
+        cwd: Some(cwd),
+        env: entorno,
+    }
+}
+
+pub fn abrir_ventana(
+    app: &tauri::AppHandle,
+    argv: &[String],
+    cwd: PathBuf,
+    entorno: Option<Vec<(String, String)>>,
+) {
+    let intent = intent_de_invocacion(argv, cwd, entorno);
+
     let state = app.state::<AppState>();
     let n = state
         .next_window
@@ -231,16 +251,7 @@ pub fn abrir_ventana(
 
     {
         let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.insert(
-            label.clone(),
-            LaunchIntent {
-                program: inv.comando,
-                startup_command,
-                startup_claim: None,
-                cwd: Some(cwd),
-                env: entorno,
-            },
-        );
+        mapa.insert(label.clone(), intent);
     }
 
     let construccion =
@@ -550,5 +561,75 @@ mod tests {
             comando,
             Some(format!("cd '{}'\n", tmp.0.join("a").to_string_lossy()))
         );
+    }
+
+    fn entorno_con_path(path: &str) -> Option<Vec<(String, String)>> {
+        Some(vec![("PATH".to_string(), path.to_string())])
+    }
+
+    #[test]
+    fn con_e_y_un_programa_del_path_forwardeado_no_hay_comando_de_arranque() {
+        let tmp = Temporal::nuevo("intent-con-e");
+        let entorno = entorno_con_path("/usr/bin:/bin");
+
+        let intent = intent_de_invocacion(
+            &args(&["vasak-terminal", "-e", "sh"]),
+            tmp.0.clone(),
+            entorno.clone(),
+        );
+
+        assert_eq!(intent.program, Some(vec!["sh".to_string()]));
+        assert_eq!(intent.startup_command, None);
+        assert_eq!(intent.startup_claim, None);
+        assert_eq!(intent.env, entorno);
+        assert_eq!(intent.cwd, Some(tmp.0.clone()));
+    }
+
+    #[test]
+    fn sin_e_un_directorio_suelto_arma_el_comando_de_arranque() {
+        let tmp = Temporal::nuevo("intent-sin-e");
+        fs::create_dir_all(tmp.0.join("proyecto")).unwrap();
+        let entorno = entorno_con_path("/usr/bin:/bin");
+
+        let intent = intent_de_invocacion(
+            &args(&["vasak-terminal", "proyecto"]),
+            tmp.0.clone(),
+            entorno,
+        );
+
+        assert_eq!(intent.program, None);
+        assert_eq!(
+            intent.startup_command,
+            Some(format!(
+                "cd '{}'\n",
+                tmp.0.join("proyecto").to_string_lossy()
+            ))
+        );
+        assert_eq!(intent.cwd, Some(tmp.0.clone()));
+    }
+
+    #[test]
+    fn sin_entorno_forwardeado_usa_el_path_del_proceso_y_deja_env_vacio() {
+        let tmp = Temporal::nuevo("intent-sin-entorno");
+        fs::create_dir_all(tmp.0.join("carpeta")).unwrap();
+
+        let intent =
+            intent_de_invocacion(&args(&["vasak-terminal", "carpeta"]), tmp.0.clone(), None);
+
+        assert_eq!(intent.env, None);
+        assert_eq!(intent.program, None);
+        assert!(intent.startup_command.is_some());
+        assert_eq!(intent.cwd, Some(tmp.0.clone()));
+    }
+
+    #[test]
+    fn un_argv_sin_argumentos_no_pide_programa_ni_comando_de_arranque() {
+        let tmp = Temporal::nuevo("intent-argv-vacio");
+
+        let intent = intent_de_invocacion(&args(&["vasak-terminal"]), tmp.0.clone(), None);
+
+        assert_eq!(intent.program, None);
+        assert_eq!(intent.startup_command, None);
+        assert_eq!(intent.env, None);
     }
 }

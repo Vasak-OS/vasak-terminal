@@ -336,6 +336,17 @@ fn shell_de_entorno(entorno: &[(String, String)]) -> Option<String> {
         .map(|(_, valor)| valor.clone())
 }
 
+/// Reemplaza el entorno de un comando por el forwardeado: limpia el del proceso
+/// residente (`CommandBuilder` arranca con él) y pone el de quien lanzó, para que
+/// PATH, SHELL y la configuración sean los suyos. Separado para poder probarlo sin
+/// arrancar un PTY. El `TERM` lo pone quien llama, después, para que no se pierda.
+fn aplicar_entorno(cmd: &mut CommandBuilder, entorno: &[(String, String)]) {
+    cmd.env_clear();
+    for (clave, valor) in entorno {
+        cmd.env(clave, valor);
+    }
+}
+
 /// El programa a ejecutar, resuelto contra el `cwd` de la ventana cuando es un
 /// relativo con barra (`subdir/tool`, `./guion`).
 ///
@@ -474,16 +485,10 @@ pub async fn async_create_shell(
             cmd.arg(argumento);
         }
 
-        // El entorno de quien invocó, forwardeado. `CommandBuilder` arranca con el
-        // del proceso residente, así que se limpia y se pone el del lanzador: así
-        // PATH, SHELL y la configuración son los suyos, no los del backend. Para la
-        // ventana `main` es `None`: hereda el del proceso, que ya es el de su
-        // lanzador.
+        // El entorno de quien invocó, forwardeado. Para la ventana `main` es
+        // `None`: hereda el del proceso, que ya es el de su lanzador.
         if let Some(env) = &entorno {
-            cmd.env_clear();
-            for (clave, valor) in env {
-                cmd.env(clave, valor);
-            }
+            aplicar_entorno(&mut cmd, env);
         }
         cmd.env("TERM", "xterm-256color");
 
@@ -1266,5 +1271,36 @@ mod tests_shell_de_entorno {
     fn sin_shell_en_el_entorno_no_hay_valor() {
         assert_eq!(shell_de_entorno(&[par("PATH", "/usr/bin")]), None);
         assert_eq!(shell_de_entorno(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod tests_aplicar_entorno {
+    use super::aplicar_entorno;
+    use portable_pty::CommandBuilder;
+
+    fn par(clave: &str, valor: &str) -> (String, String) {
+        (clave.to_string(), valor.to_string())
+    }
+
+    #[test]
+    fn pone_cada_par_del_entorno_forwardeado() {
+        let mut cmd = CommandBuilder::new("sh");
+
+        aplicar_entorno(&mut cmd, &[par("FOO", "bar"), par("PATH", "/x")]);
+
+        assert_eq!(cmd.get_env("FOO").and_then(|v| v.to_str()), Some("bar"));
+        assert_eq!(cmd.get_env("PATH").and_then(|v| v.to_str()), Some("/x"));
+    }
+
+    #[test]
+    fn limpia_el_entorno_previo_antes_de_poner_el_forwardeado() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env("VIEJO", "1");
+
+        aplicar_entorno(&mut cmd, &[par("NUEVO", "2")]);
+
+        assert!(cmd.get_env("VIEJO").is_none());
+        assert_eq!(cmd.get_env("NUEVO").and_then(|v| v.to_str()), Some("2"));
     }
 }

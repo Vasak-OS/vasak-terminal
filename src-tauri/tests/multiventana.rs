@@ -582,11 +582,17 @@ fn la_segunda_invocacion_llama_al_overlay_interno_y_no_al_comando() {
 fn abrir_ventana_usa_el_path_forwardeado_para_resolver_el_programa() {
     let lib = read_source("src/lib.rs");
     let abrir = cuerpo_de(&lib, "pub fn abrir_ventana");
+    let intent = cuerpo_de(&lib, "fn intent_de_invocacion");
 
     assert!(
         abrir.contains("entorno: Option<Vec<(String, String)>>"),
         "abrir_ventana debe recibir el entorno forwardeado"
     );
+    assert!(
+        abrir.contains("intent_de_invocacion("),
+        "abrir_ventana delega el cálculo de la intención"
+    );
+    let abrir = intent;
     assert!(
         abrir.contains("rutas_de_entorno("),
         "el PATH forwardeado se parte con rutas_de_entorno"
@@ -613,13 +619,17 @@ fn la_shell_aplica_el_entorno_forwardeado_al_comando() {
     let bloque = crear
         .find("if let Some(env) = &entorno")
         .expect("falta aplicar el entorno forwardeado cuando existe");
-    let resto = &crear[bloque..];
     assert!(
-        resto.contains("cmd.env_clear()"),
+        crear[bloque..].contains("aplicar_entorno(&mut cmd"),
+        "el entorno forwardeado se aplica al comando"
+    );
+    let aplicar = cuerpo_de(&commands, "fn aplicar_entorno");
+    assert!(
+        aplicar.contains("cmd.env_clear()"),
         "se parte de un entorno vacío: el del backend no debe filtrarse"
     );
     assert!(
-        resto.contains("cmd.env("),
+        aplicar.contains("cmd.env("),
         "cada par forwardeado se aplica al comando"
     );
 }

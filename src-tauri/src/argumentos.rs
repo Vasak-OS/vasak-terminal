@@ -158,7 +158,18 @@ pub fn esta_disponible_en(programa: &str, rutas: &[PathBuf], base: &Path) -> boo
         return es_ejecutable(&resuelta);
     }
 
-    rutas.iter().any(|ruta| es_ejecutable(&ruta.join(programa)))
+    // Una entrada relativa del PATH —o la vacía, que es el directorio actual— se
+    // resuelve también contra `base` y no contra el `cwd` del proceso: para la
+    // segunda invocación, el directorio que manda es el de quien lanzó, no el del
+    // backend residente.
+    rutas.iter().any(|ruta| {
+        let dir = if ruta.is_absolute() {
+            ruta.clone()
+        } else {
+            base.join(ruta)
+        };
+        es_ejecutable(&dir.join(programa))
+    })
 }
 
 #[cfg(unix)]
@@ -182,13 +193,24 @@ pub fn rutas_del_entorno() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Parte un valor de `PATH` —el `$PATH` forwardeado de quien invocó— en rutas.
-/// Vacío si la cadena está vacía.
+/// Parte un valor de `PATH` —el `$PATH` forwardeado de quien invocó— en rutas,
+/// igual que `rutas_del_entorno` con el del proceso. Un `PATH` vacío da un
+/// componente vacío (el directorio actual), que `esta_disponible_en` resuelve
+/// contra la base; no se saltea, para no partir un `-e "x y"` que vive en el `cwd`
+/// del lanzador cuando su `PATH` está vacío.
 pub fn rutas_de_path(path: &str) -> Vec<PathBuf> {
-    if path.is_empty() {
-        return Vec::new();
-    }
     std::env::split_paths(path).collect()
+}
+
+/// El `PATH` de un entorno forwardeado (pares `KEY=VALUE`), partido en rutas. Si
+/// el entorno no trae `PATH`, vacío —como `rutas_del_entorno` cuando el proceso no
+/// tiene `PATH`—.
+pub fn rutas_de_entorno(entorno: &[(String, String)]) -> Vec<PathBuf> {
+    entorno
+        .iter()
+        .find(|(clave, _)| clave == "PATH")
+        .map(|(_, valor)| rutas_de_path(valor))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -433,7 +455,84 @@ mod pruebas {
     }
 
     #[test]
-    fn un_path_vacio_no_da_rutas() {
-        assert!(rutas_de_path("").is_empty());
+    fn un_path_vacio_es_un_componente_vacio() {
+        // Como `rutas_del_entorno`: el componente vacío es el directorio actual.
+        assert_eq!(rutas_de_path(""), vec![PathBuf::new()]);
+    }
+
+    #[test]
+    fn un_path_conserva_las_entradas_relativas() {
+        assert_eq!(
+            rutas_de_path("bin:/usr/bin"),
+            vec![PathBuf::from("bin"), PathBuf::from("/usr/bin")]
+        );
+    }
+
+    fn par(clave: &str, valor: &str) -> (String, String) {
+        (clave.to_string(), valor.to_string())
+    }
+
+    #[test]
+    fn el_path_del_entorno_forwardeado_se_parte_en_rutas() {
+        let entorno = vec![par("HOME", "/home/u"), par("PATH", "/usr/bin:/opt/x")];
+
+        assert_eq!(
+            rutas_de_entorno(&entorno),
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/opt/x")]
+        );
+    }
+
+    #[test]
+    fn un_entorno_sin_path_no_da_rutas() {
+        assert!(rutas_de_entorno(&[par("HOME", "/home/u")]).is_empty());
+        assert!(rutas_de_entorno(&[]).is_empty());
+    }
+
+    #[test]
+    fn una_entrada_relativa_del_path_se_resuelve_contra_la_base() {
+        let base = un_directorio_con("x", "y");
+        std::fs::create_dir_all(base.join("herr")).unwrap();
+        let ejecutable = un_directorio_con("rel-tool", "otro");
+        std::fs::rename(ejecutable.join("rel-tool"), base.join("herr/rel-tool")).unwrap();
+
+        let rutas = [PathBuf::from("herr")];
+        assert!(esta_disponible_en("rel-tool", &rutas, &base));
+
+        // Con otra base la misma entrada relativa no lo encuentra.
+        let otra = un_directorio_con("ajeno-rel", "otro");
+        assert!(!esta_disponible_en("rel-tool", &rutas, &otra));
+    }
+
+    #[test]
+    fn la_entrada_vacia_del_path_es_la_base_y_no_el_cwd() {
+        let base = un_directorio_con("en-la-base", "otro");
+        let rutas = [PathBuf::new()];
+
+        assert!(esta_disponible_en("en-la-base", &rutas, &base));
+
+        let otra = un_directorio_con("otra-base", "otro");
+        assert!(!esta_disponible_en("en-la-base", &rutas, &otra));
+    }
+
+    #[test]
+    fn leer_en_con_rutas_reconoce_un_programa_del_path() {
+        let dir = un_directorio_con("prog-con-rutas", "otro");
+        let base = un_directorio_con("base-rutas", "otro");
+        let rutas = [dir];
+
+        let hallado = leer_en_con_rutas(
+            &["-e".to_string(), "prog-con-rutas".to_string()],
+            &base,
+            &rutas,
+        );
+        assert_eq!(hallado.comando, comando(&["prog-con-rutas"]));
+
+        // Con un nombre inexistente y con espacios se parte como línea de shell.
+        let ausente = leer_en_con_rutas(
+            &["-e".to_string(), "no-existe-xyz a".to_string()],
+            &base,
+            &rutas,
+        );
+        assert_eq!(ausente.comando, comando(&["no-existe-xyz", "a"]));
     }
 }

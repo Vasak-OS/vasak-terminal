@@ -313,11 +313,12 @@ fn async_create_shell_resuelve_el_programa_contra_el_cwd() {
     );
 }
 
-const COMANDOS_SOBRE_UNA_SESION: [&str; 4] = [
+/// `async_close_shell` no va acá: chequea y saca la sesión bajo un solo lock
+/// (ver `cerrar_el_shell_comprueba_la_propiedad_y_saca_la_sesion_bajo_un_solo_lock`).
+const COMANDOS_SOBRE_UNA_SESION: [&str; 3] = [
     "pub async fn async_write_to_pty",
     "pub async fn async_resize_pty",
     "pub async fn async_get_shell_status",
-    "pub async fn async_close_shell",
 ];
 
 #[test]
@@ -374,23 +375,101 @@ fn los_comandos_pty_resuelven_la_sesion_con_chequeo_de_propiedad() {
 }
 
 #[test]
-fn cerrar_el_shell_comprueba_la_propiedad_antes_de_cerrar_la_sesion() {
+fn cerrar_el_shell_comprueba_la_propiedad_y_saca_la_sesion_bajo_un_solo_lock() {
     let commands = read_source("src/commands.rs");
     let cuerpo = cuerpo_de(&commands, "pub async fn async_close_shell");
 
+    let lock = cuerpo
+        .find("state.sessions.lock()")
+        .expect("async_close_shell debe tomar el lock de sesiones");
     let propiedad = cuerpo
-        .find("get_owned_session(")
+        .find("es_duena(")
         .expect("async_close_shell debe comprobar la propiedad");
+    let remove = cuerpo
+        .find("sessions.remove(")
+        .expect("async_close_shell debe sacar la sesión del mapa");
     let cierre = cuerpo
-        .find("cerrar_sesion(")
-        .expect("async_close_shell debe cerrar la sesión");
+        .find("cerrar_sesion_de(")
+        .expect("async_close_shell debe cerrar la sesión sacada");
+
     assert!(
-        propiedad < cierre,
-        "la propiedad se debe comprobar antes de cerrar la sesión"
+        lock < propiedad && propiedad < remove && remove < cierre,
+        "orden: lock, propiedad, remove, cierre"
     );
     assert!(
-        cuerpo[propiedad..cierre].contains("?;"),
-        "el error de propiedad debe cortar antes de cerrar (operador `?`)"
+        cuerpo[propiedad..remove].contains("return Err("),
+        "el error de propiedad debe cortar antes del remove"
+    );
+    assert_eq!(
+        cuerpo.matches("sessions.lock()").count(),
+        1,
+        "chequeo y remove van bajo un solo lock"
+    );
+    assert!(
+        !cuerpo.contains("get_owned_session(") && !cuerpo.contains(" cerrar_sesion("),
+        "no se vuelve a chequear y cerrar por separado"
+    );
+}
+
+#[test]
+fn reusar_una_sesion_exige_ser_su_duena() {
+    let commands = read_source("src/commands.rs");
+    let cuerpo = cuerpo_de(&commands, "async fn get_or_create_session");
+
+    let reuso = cuerpo
+        .find("sessions.get(session_id)")
+        .expect("falta el camino de reuso");
+    let resto = &cuerpo[reuso..];
+    let duena = resto
+        .find("es_duena(")
+        .expect("el reuso debe exigir la dueña");
+    let devuelve = resto
+        .find("return Ok(")
+        .expect("el reuso devuelve la sesión");
+    assert!(duena < devuelve, "la dueña se comprueba antes de devolver");
+    assert!(
+        resto[duena..devuelve].contains("no pertenece a esta ventana"),
+        "si no es la dueña, error de propiedad"
+    );
+}
+
+#[test]
+fn sin_e_la_shell_sale_del_shell_forwardeado() {
+    let commands = read_source("src/commands.rs");
+    let cuerpo = cuerpo_de(&commands, "pub async fn async_create_shell");
+
+    assert!(
+        cuerpo.contains("shell_candidates_de(shell_de_entorno("),
+        "con entorno forwardeado, los candidatos salen de su SHELL"
+    );
+    assert!(
+        cuerpo.contains("None => shell_candidates()"),
+        "sin entorno forwardeado se usa el del proceso"
+    );
+}
+
+#[test]
+fn forwardear_informa_y_la_segunda_invocacion_sale_cero_solo_si_llego() {
+    let instancia = read_source("src/instancia_unica.rs");
+
+    assert!(
+        instancia.contains("fn forwardear(nombre: &str, ruta: &str) -> Result<(), zbus::Error>"),
+        "forwardear debe devolver Result"
+    );
+    let tomar = cuerpo_de(&instancia, "fn tomar_o_forwardear");
+    let tomado = tomar
+        .find("zbus::Error::NameTaken")
+        .expect("falta manejar NameTaken");
+    let resto = &tomar[tomado..];
+    let ok = resto.find("forwardear(").expect("se forwardea");
+    let salida = resto.find("std::process::exit(0)").expect("sale con 0");
+    assert!(
+        resto[ok..salida].contains("is_ok()"),
+        "sólo sale con 0 si el forward llegó"
+    );
+    assert!(
+        tomar.contains("for _ in 0.."),
+        "si el forward falla, reintenta"
     );
 }
 
@@ -509,8 +588,8 @@ fn abrir_ventana_usa_el_path_forwardeado_para_resolver_el_programa() {
         "abrir_ventana debe recibir el entorno forwardeado"
     );
     assert!(
-        abrir.contains("rutas_de_path("),
-        "el PATH forwardeado se parte con rutas_de_path"
+        abrir.contains("rutas_de_entorno("),
+        "el PATH forwardeado se parte con rutas_de_entorno"
     );
     assert!(
         abrir.contains("leer_en_con_rutas("),

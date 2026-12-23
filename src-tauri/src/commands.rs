@@ -241,6 +241,24 @@ async fn get_or_create_session(
     let mut sessions = state.sessions.lock().await;
 
     if let Some(session) = sessions.get(session_id) {
+        // Reusar una sesión existente también exige ser su dueña, bajo este mismo
+        // candado: los demás comandos PTY ya lo exigen, pero sin esto una webview
+        // con el id de otra ventana podía recrear la shell y, sobre todo, quedarse
+        // con su canal de salida (se reemplaza más abajo). Los ids son UUID que no
+        // se comparten entre ventanas; esto es una barrera de propiedad, no el
+        // único obstáculo.
+        let pertenece = {
+            let duena = session
+                .window_label
+                .lock()
+                .unwrap_or_else(|envenenado| envenenado.into_inner());
+            es_duena(&duena, window_label)
+        };
+        if !pertenece {
+            return Err(format!(
+                "La sesión {session_id} no pertenece a esta ventana"
+            ));
+        }
         return Ok(Arc::clone(session));
     }
 
@@ -306,6 +324,16 @@ fn es_duena(window_label: &Option<String>, webview_label: &str) -> bool {
 /// elemento, en orden de preferencia.
 fn shell_candidates() -> Vec<Vec<String>> {
     shell_candidates_de(env::var("SHELL").ok())
+}
+
+/// El valor de `SHELL` en un entorno forwardeado, si lo trae. Para que una ventana
+/// nueva abra la shell de quien la lanzó y no la del backend residente: aplicar el
+/// entorno al hijo cambia su `$SHELL`, pero no qué binario se elige acá.
+fn shell_de_entorno(entorno: &[(String, String)]) -> Option<String> {
+    entorno
+        .iter()
+        .find(|(clave, _)| clave == "SHELL")
+        .map(|(_, valor)| valor.clone())
 }
 
 /// El programa a ejecutar, resuelto contra el `cwd` de la ventana cuando es un
@@ -430,7 +458,12 @@ pub async fn async_create_shell(
     // ventana se abre, parece que funcionó, y lo que se pidió no corrió nunca.
     let candidates: Vec<Vec<String>> = match &pedido {
         Some(argv) => vec![argv.clone()],
-        None => shell_candidates(),
+        // Sin `-e`, la shell por defecto: la del entorno forwardeado si lo hay
+        // —la de quien lanzó la ventana—, si no la del proceso.
+        None => match &entorno {
+            Some(env) => shell_candidates_de(shell_de_entorno(env)),
+            None => shell_candidates(),
+        },
     };
 
     let mut spawn_errors: Vec<String> = Vec::new();
@@ -667,11 +700,32 @@ pub async fn async_close_shell(
     session_id: &str,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    // Exige propiedad antes de cerrar: una webview no cierra el PTY de otra
-    // ventana. `cerrar_sesion` es idempotente, así que la carrera entre el
-    // chequeo y el cierre, en el peor caso, no hace nada.
-    get_owned_session(&state, session_id, webview.label()).await?;
-    cerrar_sesion(&state, session_id).await;
+    // Exige propiedad y saca la sesión del mapa **bajo un solo lock**, y recién
+    // después la cierra: una webview no cierra el PTY de otra ventana. Chequear y
+    // sacar por separado dejaba una ventana en la que, entre el chequeo y el
+    // `remove`, otra invocación de la misma ventana podía cerrar y recrear la
+    // sesión con el mismo id, y este cierre terminaba sacando la nueva. El orden
+    // de locks (`sessions` antes que `window_label`) es el de
+    // `close_sessions_for_window`.
+    let sesion = {
+        let mut sessions = state.sessions.lock().await;
+        let pertenece = sessions.get(session_id).is_some_and(|sesion| {
+            let duena = sesion
+                .window_label
+                .lock()
+                .unwrap_or_else(|envenenado| envenenado.into_inner());
+            es_duena(&duena, webview.label())
+        });
+        if !pertenece {
+            return Err(format!(
+                "La sesión {session_id} no pertenece a esta ventana"
+            ));
+        }
+        sessions.remove(session_id)
+    };
+    if let Some(sesion) = sesion {
+        cerrar_sesion_de(&sesion).await;
+    }
     Ok(())
 }
 
@@ -1187,5 +1241,30 @@ mod tests_ppid_de_stat {
     #[test]
     fn un_ppid_que_no_es_numero_no_tiene_ppid() {
         assert_eq!(ppid_de_stat("1 (bash) S abc 1"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests_shell_de_entorno {
+    use super::shell_de_entorno;
+
+    fn par(clave: &str, valor: &str) -> (String, String) {
+        (clave.to_string(), valor.to_string())
+    }
+
+    #[test]
+    fn devuelve_la_shell_del_entorno_forwardeado() {
+        let entorno = vec![par("PATH", "/usr/bin"), par("SHELL", "/usr/bin/fish")];
+
+        assert_eq!(
+            shell_de_entorno(&entorno),
+            Some("/usr/bin/fish".to_string())
+        );
+    }
+
+    #[test]
+    fn sin_shell_en_el_entorno_no_hay_valor() {
+        assert_eq!(shell_de_entorno(&[par("PATH", "/usr/bin")]), None);
+        assert_eq!(shell_de_entorno(&[]), None);
     }
 }

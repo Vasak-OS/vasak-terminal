@@ -208,11 +208,7 @@ pub fn abrir_ventana(
     // spawnea, no el del backend residente. Sin entorno forwardeado, el del
     // proceso.
     let rutas = match &entorno {
-        Some(env) => env
-            .iter()
-            .find(|(clave, _)| clave == "PATH")
-            .map(|(_, valor)| crate::argumentos::rutas_de_path(valor))
-            .unwrap_or_default(),
+        Some(env) => crate::argumentos::rutas_de_entorno(env),
         None => crate::argumentos::rutas_del_entorno(),
     };
     // Con el `cwd` de quien invocó: un `-e ./guion` suyo es relativo a ése, no al

@@ -91,7 +91,12 @@ fn parsear_environ(bytes: &[u8]) -> Vec<(String, String)> {
 /// El nombre y la ruta D-Bus, derivados del identificador de la app. Los mismos
 /// que usaba el plugin, para que una instancia vieja y una nueva se reconozcan.
 fn nombre_y_ruta(app: &AppHandle) -> (String, String) {
-    let nombre = format!("{}.SingleInstance", app.config().identifier);
+    derivar_nombre_ruta(&app.config().identifier)
+}
+
+/// La derivación en sí, pura, para poder probarla sin un `AppHandle`.
+fn derivar_nombre_ruta(identifier: &str) -> (String, String) {
+    let nombre = format!("{identifier}.SingleInstance");
     let mut ruta = nombre.replace('.', "/").replace('-', "_");
     if !ruta.starts_with('/') {
         ruta = format!("/{ruta}");
@@ -99,59 +104,62 @@ fn nombre_y_ruta(app: &AppHandle) -> (String, String) {
     (nombre, ruta)
 }
 
+/// Construye la conexión que es dueña del nombre único, sirviendo el forward.
+/// `Err(zbus::Error::NameTaken)` si el nombre ya está tomado —hay otra instancia—.
+fn construir_duena(app: &AppHandle, nombre: &str, ruta: &str) -> Result<Connection, zbus::Error> {
+    let servicio = Servicio { app: app.clone() };
+    zbus::blocking::connection::Builder::session()?
+        .name(nombre)?
+        .replace_existing_names(false)
+        .allow_name_replacements(false)
+        .serve_at(ruta, servicio)?
+        .build()
+}
+
 /// Intenta ser la instancia única. Si logra el nombre D-Bus, se queda sirviendo el
 /// forward. Si ya está tomado, le forwardea esta invocación al que corre y termina
-/// el proceso. Sin bus de sesión, arranca normal.
+/// el proceso **sólo si el forward llegó**. Sin bus de sesión, arranca normal.
 fn tomar_o_forwardear(app: &AppHandle) {
     let (nombre, ruta) = nombre_y_ruta(app);
 
-    let constructor = match zbus::blocking::connection::Builder::session() {
-        Ok(constructor) => constructor,
-        Err(error) => {
-            eprintln!("[vasak-terminal] sin bus de sesión, arranco normal: {error}");
-            return;
-        }
-    };
-
-    let servicio = Servicio { app: app.clone() };
-
-    let intento = constructor
-        .name(nombre.as_str())
-        .and_then(|constructor| {
-            constructor
-                .replace_existing_names(false)
-                .allow_name_replacements(false)
-                .serve_at(ruta.as_str(), servicio)
-        })
-        .and_then(|constructor| constructor.build());
-
-    match intento {
-        // Somos la instancia única: guardamos la conexión para no soltar el nombre.
-        Ok(conexion) => {
-            let _ = DUENA.set(conexion);
-        }
-        // Ya hay una corriendo: le pasamos esta invocación y salimos.
-        Err(zbus::Error::NameTaken) => {
-            forwardear(&nombre, &ruta);
-            app.cleanup_before_exit();
-            std::process::exit(0);
-        }
-        Err(error) => {
-            eprintln!("[vasak-terminal] bus de sesión no disponible, arranco normal: {error}");
+    // Unos pocos intentos: si el primario muere entre que vemos el nombre tomado y
+    // el forward, el forward no llega a nadie, así que volvemos a intentar tomar el
+    // nombre —puede que ahora el primario seamos nosotros— en vez de salir 0 sin
+    // haber abierto ninguna ventana.
+    for _ in 0..5 {
+        match construir_duena(app, &nombre, &ruta) {
+            // Somos la instancia única: guardamos la conexión para no soltar el
+            // nombre.
+            Ok(conexion) => {
+                let _ = DUENA.set(conexion);
+                return;
+            }
+            // Ya hay una corriendo: le pasamos esta invocación. Salimos con éxito
+            // sólo si el forward llegó; si falló, el primario pudo caerse y
+            // reintentamos tomar el nombre.
+            Err(zbus::Error::NameTaken) => {
+                if forwardear(&nombre, &ruta).is_ok() {
+                    app.cleanup_before_exit();
+                    std::process::exit(0);
+                }
+            }
+            Err(error) => {
+                eprintln!("[vasak-terminal] bus de sesión no disponible, arranco normal: {error}");
+                return;
+            }
         }
     }
+
+    eprintln!(
+        "[vasak-terminal] no pude tomar el nombre único ni forwardear la invocación; arranco normal"
+    );
 }
 
 /// Le manda al backend que ya corre el pid, el `argv` y el `cwd` de esta
-/// invocación.
-fn forwardear(nombre: &str, ruta: &str) {
-    let conexion = match Connection::session() {
-        Ok(conexion) => conexion,
-        Err(error) => {
-            eprintln!("[vasak-terminal] no pude conectar al bus para forwardear: {error}");
-            return;
-        }
-    };
+/// invocación. `Err` si no hay a quién pasárselo (el primario se cayó, o no hay
+/// bus): quien llama decide si reintenta tomar el nombre.
+fn forwardear(nombre: &str, ruta: &str) -> Result<(), zbus::Error> {
+    let conexion = Connection::session()?;
 
     let pid = std::process::id();
     let argv: Vec<String> = std::env::args().collect();
@@ -160,15 +168,14 @@ fn forwardear(nombre: &str, ruta: &str) {
         .to_string_lossy()
         .into_owned();
 
-    if let Err(error) = conexion.call_method(
+    conexion.call_method(
         Some(nombre),
         ruta,
         Some(INTERFAZ),
         "Forward",
         &(pid, argv, cwd),
-    ) {
-        eprintln!("[vasak-terminal] no pude forwardear la invocación: {error}");
-    }
+    )?;
+    Ok(())
 }
 
 /// El plugin de Tauri que instala la instancia única. Va primero entre los
@@ -185,7 +192,7 @@ pub fn init() -> TauriPlugin<Wry> {
 
 #[cfg(test)]
 mod pruebas {
-    use super::parsear_environ;
+    use super::{derivar_nombre_ruta, entorno_de_proceso, parsear_environ};
 
     fn par(clave: &str, valor: &str) -> (String, String) {
         (clave.to_string(), valor.to_string())
@@ -229,5 +236,48 @@ mod pruebas {
     #[test]
     fn sin_bytes_no_hay_entorno() {
         assert!(parsear_environ(b"").is_empty());
+    }
+
+    #[test]
+    fn el_nombre_y_la_ruta_salen_del_identificador() {
+        assert_eq!(
+            derivar_nombre_ruta("org.vasakos.terminal"),
+            (
+                "org.vasakos.terminal.SingleInstance".to_string(),
+                "/org/vasakos/terminal/SingleInstance".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn los_guiones_del_identificador_son_guion_bajo_en_la_ruta() {
+        let (nombre, ruta) = derivar_nombre_ruta("org.vasak-os.mi-terminal");
+
+        assert_eq!(nombre, "org.vasak-os.mi-terminal.SingleInstance");
+        assert_eq!(ruta, "/org/vasak_os/mi_terminal/SingleInstance");
+    }
+
+    #[test]
+    fn la_ruta_siempre_empieza_con_barra() {
+        for identificador in ["a", "a.b", "org.x-y.z"] {
+            let (_, ruta) = derivar_nombre_ruta(identificador);
+            assert!(ruta.starts_with('/'), "ruta sin barra: {ruta}");
+        }
+    }
+
+    #[test]
+    fn el_entorno_del_propio_proceso_se_lee() {
+        let entorno = entorno_de_proceso(std::process::id())
+            .expect("el entorno del propio proceso debe poder leerse");
+
+        assert!(!entorno.is_empty());
+        if std::env::var_os("PATH").is_some() {
+            assert!(entorno.iter().any(|(clave, _)| clave == "PATH"));
+        }
+    }
+
+    #[test]
+    fn un_pid_inexistente_no_tiene_entorno() {
+        assert_eq!(entorno_de_proceso(u32::MAX), None);
     }
 }

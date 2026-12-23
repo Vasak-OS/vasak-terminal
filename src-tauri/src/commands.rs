@@ -258,12 +258,16 @@ async fn get_session(
 // create a shell and add to it the $TERM env variable so we can use clear and other commands
 pub async fn async_create_shell(
     app: AppHandle,
+    webview: tauri::WebviewWindow,
     session_id: &str,
     rows: u16,
     cols: u16,
     on_output: Channel<InvokeResponseBody>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // Qué ventana pide la shell: su programa `-e` y su comando de arranque viven
+    // keyados por este label, no en un estado global del proceso.
+    let label = webview.label().to_string();
     let session = get_or_create_session(&state, session_id, rows, cols).await?;
 
     // El canal se guarda antes de arrancar la shell, así que no hay ventana por
@@ -297,7 +301,10 @@ pub async fn async_create_shell(
     // `false`, así que el frontend puede reintentar — y ese reintento entraba por
     // la rama sin comando y abría **una shell en lugar del programa pedido**,
     // que es exactamente el silencio que este camino trata de evitar.
-    let pedido = state.comando.lock().await.clone();
+    let pedido = {
+        let mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.get(&label).and_then(|intent| intent.program.clone())
+    };
 
     // Qué se va a correr, en orden de preferencia. Cada candidato es un `argv`
     // entero y no una cadena, así que los argumentos llegan tal cual se
@@ -350,7 +357,12 @@ pub async fn async_create_shell(
                 // Arrancó: recién ahora deja de estar pendiente, así la pestaña
                 // siguiente de esta misma ventana recibe su shell y no otra
                 // copia del programa.
-                *state.comando.lock().await = None;
+                {
+                    let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(intent) = mapa.get_mut(&label) {
+                        intent.program = None;
+                    }
+                }
 
                 let pid = child.process_id();
                 if let Some(shell_pid) = pid {
@@ -494,18 +506,23 @@ pub async fn async_get_shell_status(
 
 #[tauri::command]
 pub async fn async_take_startup_command(
+    webview: tauri::WebviewWindow,
     session_id: &str,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let mut startup_command_state = state.startup_command_state.lock().await;
+    let label = webview.label().to_string();
+    let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
 
-    let Some(command) = startup_command_state.command.clone() else {
+    let Some(intent) = mapa.get_mut(&label) else {
+        return Ok(None);
+    };
+    let Some(command) = intent.startup_command.clone() else {
         return Ok(None);
     };
 
-    match startup_command_state.claim.as_deref() {
+    match intent.startup_claim.as_deref() {
         None => {
-            startup_command_state.claim = Some(session_id.to_string());
+            intent.startup_claim = Some(session_id.to_string());
             Ok(Some(command))
         }
         Some(claimed_by) if claimed_by == session_id => Ok(Some(command)),
@@ -515,24 +532,30 @@ pub async fn async_take_startup_command(
 
 #[tauri::command]
 pub async fn async_confirm_startup_command_delivered(
+    webview: tauri::WebviewWindow,
     session_id: &str,
     delivered_command: &str,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let mut startup_command_state = state.startup_command_state.lock().await;
+    let label = webview.label().to_string();
+    let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
 
-    let claim_matches = startup_command_state
-        .claim
+    let Some(intent) = mapa.get_mut(&label) else {
+        return Ok(());
+    };
+
+    let claim_matches = intent
+        .startup_claim
         .as_ref()
         .is_some_and(|claimed_by| claimed_by == session_id);
-    let command_matches = startup_command_state
-        .command
+    let command_matches = intent
+        .startup_command
         .as_ref()
         .is_some_and(|value| value == delivered_command);
 
     if claim_matches && command_matches {
-        startup_command_state.command.take();
-        startup_command_state.claim.take();
+        intent.startup_command.take();
+        intent.startup_claim.take();
     }
 
     Ok(())
@@ -547,8 +570,11 @@ thread_local! {
 }
 
 #[tauri::command]
-pub fn is_overlay_mode(state: tauri::State<'_, AppState>) -> bool {
-    state.is_overlay
+pub fn is_overlay_mode(webview: tauri::WebviewWindow, state: tauri::State<'_, AppState>) -> bool {
+    // Sólo la ventana inicial `main` del proceso overlay es el desplegable. Las
+    // ventanas que crea una segunda invocación (`term-<n>`) son siempre normales,
+    // aunque las hospede el proceso del overlay.
+    state.is_overlay && webview.label() == "main"
 }
 
 #[tauri::command]

@@ -2,7 +2,7 @@ use portable_pty::PtyPair;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicU32, Arc, Mutex},
 };
 use tauri::{async_runtime::Mutex as AsyncMutex, ipc::Channel, ipc::InvokeResponseBody};
 
@@ -35,20 +35,32 @@ pub struct TerminalSession {
     pub output: Mutex<Option<Channel<InvokeResponseBody>>>,
 }
 
-pub struct AppState {
-    pub sessions: Arc<AsyncMutex<HashMap<String, Arc<TerminalSession>>>>,
-    pub startup_command_state: Arc<AsyncMutex<StartupCommandState>>,
-    pub is_overlay: bool,
-    /// El programa que pidió la línea de comandos con `-e`, si pidió alguno.
-    ///
-    /// Se **saca** la primera vez que se crea una sesión, y por eso es un
-    /// `Option` detrás de un candado y no un campo de sólo lectura: quien abra
-    /// una pestaña nueva en esa misma ventana tiene que recibir su shell y no
-    /// otra copia del programa.
-    pub comando: Arc<AsyncMutex<Option<Vec<String>>>>,
+/// La intención de lanzamiento de **una** ventana: lo que pidió el `argv` que la
+/// abrió. Cada ventana —la inicial `main` y las que crea una segunda invocación
+/// reusando el backend— tiene la suya, keyada por el label de la ventana, para
+/// que la primera pestaña de esa ventana reciba su programa y su comando de
+/// arranque, y no los de otra ventana.
+#[derive(Default)]
+pub struct LaunchIntent {
+    /// El programa que pidió `-e`, si pidió alguno. Se **saca** cuando la primera
+    /// shell de la ventana arranca de verdad: quien abra una pestaña nueva en esa
+    /// misma ventana recibe su shell y no otra copia del programa.
+    pub program: Option<Vec<String>>,
+    /// El comando de arranque —entrar a un directorio, correr un guion— que sale
+    /// de los argumentos sueltos de la invocación. Lo reclama una sola pestaña.
+    pub startup_command: Option<String>,
+    /// Qué pestaña reclamó el comando de arranque de esta ventana.
+    pub startup_claim: Option<String>,
 }
 
-pub struct StartupCommandState {
-    pub command: Option<String>,
-    pub claim: Option<String>,
+pub struct AppState {
+    pub sessions: Arc<AsyncMutex<HashMap<String, Arc<TerminalSession>>>>,
+    /// Intención de lanzamiento por ventana (label -> intención). Candado común y
+    /// no asíncrono: son miradas y escrituras cortas, sin `await` sostenido, así
+    /// el callback de instancia única —que no es `async`— también puede sembrar
+    /// la ventana nueva antes de construirla.
+    pub launch: Mutex<HashMap<String, LaunchIntent>>,
+    pub is_overlay: bool,
+    /// Numera las ventanas nuevas para darles un label único (`term-<n>`).
+    pub next_window: AtomicU32,
 }

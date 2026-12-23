@@ -264,6 +264,43 @@ async fn get_session(
         .ok_or_else(|| format!("Session not found: {}", session_id))
 }
 
+/// Resuelve la sesión y exige que la ventana invocante sea su dueña.
+///
+/// El backend es compartido entre ventanas —una sola instancia con varias
+/// `WebviewWindow` sobre el mismo mapa de sesiones—. Sin este chequeo, una
+/// webview que tuviera a mano el id de sesión de otra ventana podría escribir en
+/// su PTY, redimensionarlo, consultarlo o cerrarlo. Los ids son UUID aleatorios
+/// que no se comparten entre ventanas, así que esto es una barrera de propiedad,
+/// no el único obstáculo. La dueña se fija al crear la sesión y nunca se
+/// reasigna.
+async fn get_owned_session(
+    state: &State<'_, AppState>,
+    session_id: &str,
+    webview_label: &str,
+) -> Result<Arc<TerminalSession>, String> {
+    let session = get_session(state, session_id).await?;
+    let pertenece = {
+        let duena = session
+            .window_label
+            .lock()
+            .unwrap_or_else(|envenenado| envenenado.into_inner());
+        es_duena(&duena, webview_label)
+    };
+    if !pertenece {
+        return Err(format!(
+            "La sesión {session_id} no pertenece a esta ventana"
+        ));
+    }
+    Ok(session)
+}
+
+/// ¿La sesión cuyo dueño registrado es `window_label` pertenece a la ventana
+/// `webview_label`? Pura, para poder probar la regla de propiedad sin un runtime
+/// de Tauri. Una sesión sin dueño (`None`) no pertenece a nadie.
+fn es_duena(window_label: &Option<String>, webview_label: &str) -> bool {
+    window_label.as_deref() == Some(webview_label)
+}
+
 /// Los candidatos a shell cuando no hay un `-e`: primero `$SHELL` si está, y
 /// después los de siempre, sin repetir. Cada candidato es un `argv` de un solo
 /// elemento, en orden de preferencia.
@@ -491,11 +528,12 @@ fn restaurar_programa(state: &AppState, label: &str, pedido: &Option<Vec<String>
 
 #[tauri::command]
 pub async fn async_write_to_pty(
+    webview: tauri::WebviewWindow,
     session_id: &str,
     data: &str,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let session = get_session(&state, session_id).await?;
+    let session = get_owned_session(&state, session_id, webview.label()).await?;
     let mut writer = session.writer.lock().await;
     write!(writer, "{}", data).map_err(|err| err.to_string())?;
     writer.flush().map_err(|err| err.to_string())
@@ -507,12 +545,13 @@ fn is_process_alive(pid: u32) -> bool {
 
 #[tauri::command]
 pub async fn async_resize_pty(
+    webview: tauri::WebviewWindow,
     session_id: &str,
     rows: u16,
     cols: u16,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let session = get_session(&state, session_id).await?;
+    let session = get_owned_session(&state, session_id, webview.label()).await?;
     let par = session.pty_pair.lock().await;
     let Some(par) = par.as_ref() else {
         // La pestaña se cerró mientras llegaba el redimensionado.
@@ -573,7 +612,15 @@ async fn cerrar_sesion(state: &AppState, session_id: &str) {
 }
 
 #[tauri::command]
-pub async fn async_close_shell(session_id: &str, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn async_close_shell(
+    webview: tauri::WebviewWindow,
+    session_id: &str,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    // Exige propiedad antes de cerrar: una webview no cierra el PTY de otra
+    // ventana. `cerrar_sesion` es idempotente, así que la carrera entre el
+    // chequeo y el cierre, en el peor caso, no hace nada.
+    get_owned_session(&state, session_id, webview.label()).await?;
     cerrar_sesion(&state, session_id).await;
     Ok(())
 }
@@ -617,10 +664,11 @@ pub fn close_sessions_for_window(app: &AppHandle, label: String) {
 
 #[tauri::command]
 pub async fn async_get_shell_status(
+    webview: tauri::WebviewWindow,
     session_id: &str,
     state: State<'_, AppState>,
 ) -> Result<ShellStatus, String> {
-    let session = get_session(&state, session_id).await?;
+    let session = get_owned_session(&state, session_id, webview.label()).await?;
     let shell_pid = *session.shell_pid.lock().await;
 
     let Some(shell_pid) = shell_pid else {
@@ -996,5 +1044,26 @@ mod tests_resolver_programa {
         for arg0 in ["subdir/tool", "./guion", "../x/y", "/bin/bash", "htop"] {
             assert_eq!(resolver(arg0, None), OsString::from(arg0), "arg0: {arg0}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_es_duena {
+    use super::es_duena;
+
+    #[test]
+    fn la_ventana_duena_coincide() {
+        assert!(es_duena(&Some("term-2".to_string()), "term-2"));
+    }
+
+    #[test]
+    fn otra_ventana_no_es_la_duena() {
+        assert!(!es_duena(&Some("term-2".to_string()), "main"));
+    }
+
+    #[test]
+    fn una_sesion_sin_duena_no_es_de_nadie() {
+        assert!(!es_duena(&None, "main"));
+        assert!(!es_duena(&None, ""));
     }
 }

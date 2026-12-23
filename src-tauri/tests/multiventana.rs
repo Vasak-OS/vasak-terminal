@@ -307,3 +307,84 @@ fn async_create_shell_resuelve_el_programa_contra_el_cwd() {
          portable-pty no resuelve `subdir/tool` contra el cwd"
     );
 }
+
+const COMANDOS_SOBRE_UNA_SESION: [&str; 4] = [
+    "pub async fn async_write_to_pty",
+    "pub async fn async_resize_pty",
+    "pub async fn async_get_shell_status",
+    "pub async fn async_close_shell",
+];
+
+#[test]
+fn get_owned_session_exige_que_la_ventana_sea_la_duena_de_la_sesion() {
+    let commands = read_source("src/commands.rs");
+    let cuerpo = cuerpo_de(&commands, "async fn get_owned_session");
+
+    assert!(
+        cuerpo.contains("webview_label: &str"),
+        "el helper debe recibir el label de la webview invocante"
+    );
+    assert!(
+        cuerpo.contains("get_session(state, session_id)"),
+        "el helper debe resolver la sesión con get_session"
+    );
+    assert!(
+        cuerpo.contains("window_label"),
+        "el helper debe leer la dueña (`window_label`) de la sesión"
+    );
+    assert!(
+        cuerpo.contains("es_duena(&duena, webview_label)"),
+        "la dueña se debe comparar contra el label de la webview con es_duena"
+    );
+    let comparacion = cuerpo_de(&commands, "fn es_duena");
+    assert!(
+        comparacion.contains("== Some(webview_label)"),
+        "es_duena debe comparar la dueña contra el label de la webview"
+    );
+    assert!(
+        cuerpo.contains("return Err(") && cuerpo.contains("no pertenece a esta ventana"),
+        "si la ventana no es la dueña el helper debe devolver Err"
+    );
+}
+
+#[test]
+fn los_comandos_pty_resuelven_la_sesion_con_chequeo_de_propiedad() {
+    let commands = read_source("src/commands.rs");
+
+    for firma in COMANDOS_SOBRE_UNA_SESION {
+        let cuerpo = cuerpo_de(&commands, firma);
+        assert!(
+            cuerpo.contains("webview: tauri::WebviewWindow"),
+            "{firma} debe recibir la ventana que lo invoca"
+        );
+        assert!(
+            cuerpo.contains("get_owned_session(&state, session_id, webview.label())"),
+            "{firma} debe resolver la sesión con get_owned_session y el label de la ventana"
+        );
+        assert!(
+            !cuerpo.contains("get_session("),
+            "{firma} no debe usar get_session crudo: una ventana tocaría el PTY de otra"
+        );
+    }
+}
+
+#[test]
+fn cerrar_el_shell_comprueba_la_propiedad_antes_de_cerrar_la_sesion() {
+    let commands = read_source("src/commands.rs");
+    let cuerpo = cuerpo_de(&commands, "pub async fn async_close_shell");
+
+    let propiedad = cuerpo
+        .find("get_owned_session(")
+        .expect("async_close_shell debe comprobar la propiedad");
+    let cierre = cuerpo
+        .find("cerrar_sesion(")
+        .expect("async_close_shell debe cerrar la sesión");
+    assert!(
+        propiedad < cierre,
+        "la propiedad se debe comprobar antes de cerrar la sesión"
+    );
+    assert!(
+        cuerpo[propiedad..cierre].contains("?;"),
+        "el error de propiedad debe cortar antes de cerrar (operador `?`)"
+    );
+}

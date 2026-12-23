@@ -260,3 +260,38 @@ fn no_se_arranca_una_shell_si_la_ventana_ya_se_cerro() {
         "al cortar, debe cerrar la sesión recién creada para no dejar una shell viva"
     );
 }
+
+#[test]
+fn si_la_ventana_muere_al_arrancar_se_mata_el_hijo() {
+    let commands = read_source("src/commands.rs");
+    let crear = cuerpo_de(&commands, "pub async fn async_create_shell");
+
+    // El pid se registra primero y recién después se lee `vivo`: es el orden que
+    // hace que, frente a `cerrar_sesion` (que baja `vivo` antes de leer el pid),
+    // al menos uno de los dos vea al otro.
+    let registro = crear
+        .find("*session_shell_pid = Some(shell_pid);")
+        .expect("async_create_shell debe registrar el pid de la shell");
+    let tras_registro = &crear[registro..];
+
+    let lectura = tras_registro
+        .find("session.vivo.load(")
+        .expect("tras registrar el pid se debe leer `vivo` para detectar el cierre");
+    let desde_lectura = &tras_registro[lectura..];
+
+    // El camino de «la ventana ya murió» termina devolviendo error.
+    let fin = desde_lectura
+        .find("return Err(")
+        .expect("si la ventana murió, el arranque debe devolver error");
+    let camino = &desde_lectura[..fin];
+
+    assert!(
+        camino.contains("libc::kill(-") && camino.contains("libc::SIGHUP"),
+        "si la ventana murió mientras arrancaba, se debe mandar SIGHUP al grupo \
+         de la shell recién creada"
+    );
+    assert!(
+        camino.contains(".wait()"),
+        "el hijo se debe cosechar para no dejar un zombi"
+    );
+}

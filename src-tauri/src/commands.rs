@@ -393,6 +393,28 @@ pub async fn async_create_shell(
                     let mut session_shell_pid = session.shell_pid.lock().await;
                     *session_shell_pid = Some(shell_pid);
                 }
+
+                // Handshake con el cierre para la ventana que se destruye en pleno
+                // arranque. `cerrar_sesion` pone `vivo=false` **antes** de leer el
+                // pid; acá el pid se registra **antes** de leer `vivo`. Con eso, en
+                // cualquier orden al menos uno ve al otro: o el cierre lee el pid y
+                // manda el SIGHUP, o lo matamos nosotros acá. Sin esto, un cierre
+                // que leyó el pid todavía vacío se saltaba el SIGHUP y dejaba el
+                // proceso vivo sin ventana.
+                if !session.vivo.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(shell_pid) = pid {
+                        // SAFETY: `shell_pid` salió de `process_id()` de este hijo.
+                        unsafe {
+                            libc::kill(-(shell_pid as i32), libc::SIGHUP);
+                        }
+                    }
+                    // Igual hay que cosecharlo para que no quede zombi.
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return Err("La ventana se cerró mientras arrancaba la shell".to_string());
+                }
+
                 thread::spawn(move || {
                     let _ = child.wait();
                 });

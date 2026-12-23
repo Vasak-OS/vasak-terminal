@@ -406,11 +406,17 @@ pub async fn async_create_shell(
     // rama sin comando y abrir **una shell en lugar del programa pedido**. El
     // `cwd` de la ventana se **lee** y no se saca: vale para cada pestaña que
     // abra, y manda dónde arranca la shell.
-    let (pedido, cwd) = {
+    // El entorno se **lee** (no se saca): vale para cada pestaña que abra la
+    // ventana, igual que el `cwd`. Sólo el programa `-e` se saca.
+    let (pedido, cwd, entorno) = {
         let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
         match mapa.get_mut(&label) {
-            Some(intent) => (intent.program.take(), intent.cwd.clone()),
-            None => (None, None),
+            Some(intent) => (
+                intent.program.take(),
+                intent.cwd.clone(),
+                intent.env.clone(),
+            ),
+            None => (None, None, None),
         }
     };
 
@@ -433,6 +439,18 @@ pub async fn async_create_shell(
         let mut cmd = CommandBuilder::new(resolver_programa(argv[0].as_str(), cwd.as_deref()));
         for argumento in &argv[1..] {
             cmd.arg(argumento);
+        }
+
+        // El entorno de quien invocó, forwardeado. `CommandBuilder` arranca con el
+        // del proceso residente, así que se limpia y se pone el del lanzador: así
+        // PATH, SHELL y la configuración son los suyos, no los del backend. Para la
+        // ventana `main` es `None`: hereda el del proceso, que ya es el de su
+        // lanzador.
+        if let Some(env) = &entorno {
+            cmd.env_clear();
+            for (clave, valor) in env {
+                cmd.env(clave, valor);
+            }
         }
         cmd.env("TERM", "xterm-256color");
 

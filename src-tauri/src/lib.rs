@@ -1,5 +1,6 @@
 pub mod argumentos;
 mod commands;
+mod instancia_unica;
 mod structs;
 
 use crate::argumentos::Invocacion;
@@ -18,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tauri::{async_runtime::Mutex as AsyncMutex, Emitter, Manager};
+use tauri::{async_runtime::Mutex as AsyncMutex, Manager};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -194,12 +195,29 @@ fn resolve_startup_command_from_args() -> Option<String> {
 /// en lugar de levantar otro proceso. Siembra la intención de lanzamiento de la
 /// ventana —su programa `-e` y su comando de arranque— keyada por el label antes
 /// de construirla, así la primera pestaña recibe lo suyo y no lo de otra ventana.
-pub fn abrir_ventana(app: &tauri::AppHandle, argv: &[String], cwd: PathBuf) {
+pub fn abrir_ventana(
+    app: &tauri::AppHandle,
+    argv: &[String],
+    cwd: PathBuf,
+    entorno: Option<Vec<(String, String)>>,
+) {
     // `argv` llega con el nombre del programa de primero, igual que en `main`.
     let args = argv.get(1..).unwrap_or(&[]);
+    // El PATH de quien invocó, forwardeado: desambiguar un `-e "x y"` y resolver
+    // un nombre pelado tienen que mirar el mismo PATH con el que después se
+    // spawnea, no el del backend residente. Sin entorno forwardeado, el del
+    // proceso.
+    let rutas = match &entorno {
+        Some(env) => env
+            .iter()
+            .find(|(clave, _)| clave == "PATH")
+            .map(|(_, valor)| crate::argumentos::rutas_de_path(valor))
+            .unwrap_or_default(),
+        None => crate::argumentos::rutas_del_entorno(),
+    };
     // Con el `cwd` de quien invocó: un `-e ./guion` suyo es relativo a ése, no al
     // del backend que ya estaba corriendo.
-    let inv = crate::argumentos::leer_en(args, &cwd);
+    let inv = crate::argumentos::leer_en_con_rutas(args, &cwd, &rutas);
 
     // El comando de arranque sólo cuando no hay `-e`, igual que en la ventana
     // inicial: con `-e` el programa pedido es el único candidato.
@@ -224,6 +242,7 @@ pub fn abrir_ventana(app: &tauri::AppHandle, argv: &[String], cwd: PathBuf) {
                 startup_command,
                 startup_claim: None,
                 cwd: Some(cwd),
+                env: entorno,
             },
         );
     }
@@ -287,6 +306,9 @@ pub fn run(invocacion: Invocacion) {
             startup_command,
             startup_claim: None,
             cwd: env::current_dir().ok(),
+            // La ventana inicial ya corre en el entorno de su propio lanzador: no
+            // hay nada que forwardear.
+            env: None,
         },
     );
 
@@ -331,21 +353,12 @@ pub fn run(invocacion: Invocacion) {
     // una ventana nueva reusando este proceso; en overlay mantiene el toggle del
     // desplegable. Antes vivía dentro del `if is_overlay`, y por eso la terminal
     // normal levantaba un proceso entero por ventana.
-    builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-        // `--overlay` se lee con el mismo parser que el resto: un `--overlay`
-        // después de un `-e` es del programa y no nuestro, así que no togglea la
-        // desplegable ni se traga el programa. El `any()` crudo ignoraba esa
-        // frontera que `argumentos::leer` respeta.
-        let pide_overlay = crate::argumentos::leer(argv.get(1..).unwrap_or(&[])).overlay;
-        if app.state::<AppState>().is_overlay && pide_overlay {
-            let _ = crate::commands::mostrar_overlay();
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.emit("vterminal:toggle-overlay", ());
-            }
-            return;
-        }
-        abrir_ventana(app, &argv, std::path::PathBuf::from(cwd));
-    }));
+    //
+    // Implementación propia (ver `instancia_unica`): forwardea el entorno de quien
+    // invocó además de `argv` y `cwd`, cosa que el plugin de Tauri no hace, para
+    // que un `-e` de una ventana nueva corra con el PATH y la configuración de su
+    // lanzador y no con los del backend residente.
+    builder = builder.plugin(crate::instancia_unica::init());
 
     // Cerrar una ventana cierra sus sesiones, pero no el backend: las demás
     // ventanas siguen. El botón del sistema no pasa por el store del frontend,

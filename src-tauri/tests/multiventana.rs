@@ -30,9 +30,13 @@ fn cuerpo_de<'a>(fuente: &'a str, firma: &str) -> &'a str {
 fn la_instancia_unica_se_registra_fuera_del_modo_overlay() {
     let lib = read_source("src/lib.rs");
 
+    assert!(
+        !lib.contains("tauri_plugin_single_instance"),
+        "el plugin ajeno se reemplazó por la instancia única propia"
+    );
     let registro = lib
-        .find("tauri_plugin_single_instance::init")
-        .expect("falta registrar tauri_plugin_single_instance");
+        .find("instancia_unica::init")
+        .expect("falta registrar instancia_unica::init");
     let if_overlay = lib
         .find("if is_overlay {")
         .expect("falta el bloque `if is_overlay`");
@@ -57,9 +61,10 @@ fn la_segunda_invocacion_abre_una_ventana_nueva_sobre_el_mismo_backend() {
         abrir.contains("term-"),
         "las ventanas nuevas se llaman `term-<n>`"
     );
+    let instancia = read_source("src/instancia_unica.rs");
     assert!(
-        lib.contains("abrir_ventana(app, &argv"),
-        "el callback de instancia única debe llamar a abrir_ventana"
+        instancia.contains("crate::abrir_ventana(&app, &argv"),
+        "el forward de instancia única debe llamar a abrir_ventana"
     );
 }
 
@@ -173,14 +178,14 @@ fn la_shell_arranca_en_el_cwd_de_quien_invoco() {
 
 #[test]
 fn el_overlay_de_la_segunda_invocacion_se_decide_con_el_parser() {
-    let lib = read_source("src/lib.rs");
+    let instancia = read_source("src/instancia_unica.rs");
 
     assert!(
-        lib.contains("argumentos::leer(") && lib.contains(".overlay"),
-        "el callback de instancia única debe decidir el overlay con argumentos::leer"
+        instancia.contains("argumentos::leer(") && instancia.contains(".overlay"),
+        "el forward de instancia única debe decidir el overlay con argumentos::leer"
     );
     assert!(
-        !lib.contains("any(|a| a == \"--overlay\")"),
+        !instancia.contains("any(|a| a == \"--overlay\")"),
         "un `--overlay` después de `-e` es del programa: no se busca a pelo en argv"
     );
 }
@@ -482,14 +487,116 @@ fn el_overlay_solo_se_controla_desde_la_ventana_main() {
 
 #[test]
 fn la_segunda_invocacion_llama_al_overlay_interno_y_no_al_comando() {
-    let lib = read_source("src/lib.rs");
+    let instancia = read_source("src/instancia_unica.rs");
 
     assert!(
-        lib.contains("commands::mostrar_overlay()"),
-        "el callback de instancia única debe usar la función interna"
+        instancia.contains("commands::mostrar_overlay()"),
+        "el forward de instancia única debe usar la función interna"
     );
     assert!(
-        !lib.contains("commands::show_overlay("),
-        "el comando exige una webview; el callback no tiene ninguna"
+        !instancia.contains("commands::show_overlay("),
+        "el comando exige una webview; el forward no tiene ninguna"
+    );
+}
+
+#[test]
+fn abrir_ventana_usa_el_path_forwardeado_para_resolver_el_programa() {
+    let lib = read_source("src/lib.rs");
+    let abrir = cuerpo_de(&lib, "pub fn abrir_ventana");
+
+    assert!(
+        abrir.contains("entorno: Option<Vec<(String, String)>>"),
+        "abrir_ventana debe recibir el entorno forwardeado"
+    );
+    assert!(
+        abrir.contains("rutas_de_path("),
+        "el PATH forwardeado se parte con rutas_de_path"
+    );
+    assert!(
+        abrir.contains("leer_en_con_rutas("),
+        "el programa de -e se resuelve contra el PATH de quien invocó"
+    );
+    assert!(
+        abrir.contains("env: entorno"),
+        "el entorno se guarda en el LaunchIntent de la ventana"
+    );
+}
+
+#[test]
+fn la_shell_aplica_el_entorno_forwardeado_al_comando() {
+    let commands = read_source("src/commands.rs");
+    let crear = cuerpo_de(&commands, "pub async fn async_create_shell");
+
+    assert!(
+        crear.contains("intent.env"),
+        "el entorno se lee de la intención de la ventana"
+    );
+    let bloque = crear
+        .find("if let Some(env) = &entorno")
+        .expect("falta aplicar el entorno forwardeado cuando existe");
+    let resto = &crear[bloque..];
+    assert!(
+        resto.contains("cmd.env_clear()"),
+        "se parte de un entorno vacío: el del backend no debe filtrarse"
+    );
+    assert!(
+        resto.contains("cmd.env("),
+        "cada par forwardeado se aplica al comando"
+    );
+}
+
+#[test]
+fn el_launch_intent_lleva_el_entorno() {
+    let structs = read_source("src/structs.rs");
+    let intent = cuerpo_de(&structs, "pub struct LaunchIntent");
+
+    assert!(
+        intent.contains("env: Option<Vec<(String, String)>>"),
+        "LaunchIntent debe llevar el entorno del lanzador"
+    );
+}
+
+#[test]
+fn el_forward_lee_el_entorno_del_lanzador_y_salta_al_hilo_principal() {
+    let instancia = read_source("src/instancia_unica.rs");
+    let forward = cuerpo_de(&instancia, "fn forward(");
+
+    assert!(
+        forward.contains("entorno_de_proceso(pid)"),
+        "forward debe leer el entorno del pid que invoca"
+    );
+    assert!(
+        instancia.contains("/proc/{pid}/environ"),
+        "el entorno sale de /proc/<pid>/environ"
+    );
+    assert!(
+        forward.contains("run_on_main_thread"),
+        "la ventana y el overlay son GTK: se tocan en el hilo principal"
+    );
+    let lectura = forward.find("entorno_de_proceso(pid)").unwrap();
+    let salto = forward.find("run_on_main_thread").unwrap();
+    assert!(lectura < salto, "el entorno se lee antes de saltar de hilo");
+}
+
+#[test]
+fn la_segunda_invocacion_sale_del_proceso_si_el_nombre_ya_esta_tomado() {
+    let instancia = read_source("src/instancia_unica.rs");
+    let tomar = cuerpo_de(&instancia, "fn tomar_o_forwardear");
+
+    let tomado = tomar
+        .find("zbus::Error::NameTaken")
+        .expect("falta manejar NameTaken");
+    let resto = &tomar[tomado..];
+    assert!(
+        resto.contains("forwardear("),
+        "se forwardea a la instancia viva"
+    );
+    assert!(
+        resto.contains("std::process::exit(0)"),
+        "la segunda invocación termina: no levanta otro backend"
+    );
+    assert!(
+        instancia.contains("pub fn init() -> TauriPlugin<Wry>"),
+        "falta el plugin que instala la instancia única"
     );
 }

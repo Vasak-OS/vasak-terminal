@@ -60,6 +60,12 @@ pub struct LaunchIntent {
     /// la shell de la ventana arranca acá, y un `-e` relativo se resuelve contra
     /// él y no contra el del proceso que ya estaba corriendo.
     pub cwd: Option<PathBuf>,
+    /// El entorno de quien invocó (`KEY=VALUE`), leído de `/proc/<pid>/environ` de
+    /// la segunda invocación. `portable-pty` arranca con el entorno del backend
+    /// residente, así que sin esto un `-e` corría con el PATH, el SHELL y la
+    /// configuración del backend y no con los de quien abrió la ventana. `None`
+    /// para la ventana inicial `main`, que ya corre en el entorno de su lanzador.
+    pub env: Option<Vec<(String, String)>>,
 }
 
 pub struct AppState {

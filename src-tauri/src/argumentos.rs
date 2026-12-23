@@ -65,6 +65,13 @@ pub fn leer_en(args: &[String], base: &Path) -> Invocacion {
     leer_con(args, |programa| esta_disponible_en(programa, &rutas, base))
 }
 
+/// Lo mismo que `leer_en`, pero con el PATH ya partido por parámetro —el de quien
+/// invocó, forwardeado desde su entorno— en vez del del proceso residente. Así la
+/// desambiguación de un `-e "x y"` mira el PATH del lanzador, igual que el spawn.
+pub fn leer_en_con_rutas(args: &[String], base: &Path, rutas: &[PathBuf]) -> Invocacion {
+    leer_con(args, |programa| esta_disponible_en(programa, rutas, base))
+}
+
 /// Lo mismo, diciéndole cómo se comprueba que un programa exista.
 ///
 /// Por parámetro para poder probarlo: con el disco de verdad, la prueba diría
@@ -168,11 +175,20 @@ fn es_ejecutable(ruta: &Path) -> bool {
     ruta.is_file()
 }
 
-/// El PATH del entorno, partido. Vacío si no hay.
+/// El PATH del entorno del proceso, partido. Vacío si no hay.
 pub fn rutas_del_entorno() -> Vec<PathBuf> {
     std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default()
+}
+
+/// Parte un valor de `PATH` —el `$PATH` forwardeado de quien invocó— en rutas.
+/// Vacío si la cadena está vacía.
+pub fn rutas_de_path(path: &str) -> Vec<PathBuf> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    std::env::split_paths(path).collect()
 }
 
 #[cfg(test)]
@@ -402,5 +418,22 @@ mod pruebas {
             leer_en(&args, &otra).comando,
             Some(vec!["./x".to_string(), "y".to_string()])
         );
+    }
+
+    #[test]
+    fn un_path_con_varias_rutas_se_parte() {
+        assert_eq!(
+            rutas_de_path("/usr/bin:/opt/x/bin:/home/u/.local/bin"),
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/opt/x/bin"),
+                PathBuf::from("/home/u/.local/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn un_path_vacio_no_da_rutas() {
+        assert!(rutas_de_path("").is_empty());
     }
 }

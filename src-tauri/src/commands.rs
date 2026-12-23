@@ -271,6 +271,25 @@ fn shell_candidates() -> Vec<Vec<String>> {
     shell_candidates_de(env::var("SHELL").ok())
 }
 
+/// El programa a ejecutar, resuelto contra el `cwd` de la ventana cuando es un
+/// relativo con barra (`subdir/tool`, `./guion`).
+///
+/// `portable-pty` 0.9.0 sólo cuelga del `cwd` los relativos con prefijo `./` o
+/// `../`; cualquier otro relativo con barra lo busca por PATH y no lo encuentra,
+/// aunque exista en el directorio de invocación —que es justo lo que la
+/// comprobación previa (`esta_disponible_en`) sí resolvió contra ese directorio,
+/// con lo que pasaba el chequeo y fallaba al arrancar—. Un nombre pelado sin
+/// barra sigue yendo por PATH; un absoluto queda igual.
+fn resolver_programa(arg0: &str, cwd: Option<&std::path::Path>) -> std::ffi::OsString {
+    if let Some(dir) = cwd {
+        let ruta = std::path::Path::new(arg0);
+        if arg0.contains('/') && ruta.is_relative() {
+            return dir.join(ruta).into_os_string();
+        }
+    }
+    std::ffi::OsString::from(arg0)
+}
+
 /// Lo mismo, con el valor de `$SHELL` por parámetro para poder probarlo sin
 /// tocar el entorno del proceso.
 fn shell_candidates_de(shell_env: Option<String>) -> Vec<Vec<String>> {
@@ -374,7 +393,7 @@ pub async fn async_create_shell(
     let mut spawn_errors: Vec<String> = Vec::new();
 
     for argv in candidates {
-        let mut cmd = CommandBuilder::new(argv[0].as_str());
+        let mut cmd = CommandBuilder::new(resolver_programa(argv[0].as_str(), cwd.as_deref()));
         for argumento in &argv[1..] {
             cmd.arg(argumento);
         }
@@ -920,5 +939,62 @@ mod tests_shells {
             assert!(nombres.contains(&esperada), "falta {esperada}");
         }
         assert!(candidatos.iter().all(|c| c.len() == 1));
+    }
+}
+
+#[cfg(test)]
+mod tests_resolver_programa {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    const CWD: &str = "/home/u/proj";
+
+    fn resolver(arg0: &str, cwd: Option<&str>) -> OsString {
+        resolver_programa(arg0, cwd.map(Path::new))
+    }
+
+    #[test]
+    fn un_relativo_con_barra_sin_prefijo_se_cuelga_del_cwd() {
+        assert_eq!(
+            resolver("subdir/tool", Some(CWD)),
+            OsString::from("/home/u/proj/subdir/tool")
+        );
+    }
+
+    #[test]
+    fn un_relativo_con_punto_barra_se_cuelga_del_cwd_y_queda_absoluto() {
+        let resuelto = resolver("./guion", Some(CWD));
+        assert!(Path::new(&resuelto).is_absolute());
+        assert!(Path::new(&resuelto).starts_with(CWD));
+        assert!(Path::new(&resuelto).ends_with("guion"));
+    }
+
+    #[test]
+    fn un_relativo_con_punto_punto_se_cuelga_del_cwd() {
+        let resuelto = resolver("../x/y", Some(CWD));
+        assert!(Path::new(&resuelto).is_absolute());
+        assert!(Path::new(&resuelto).starts_with(CWD));
+        assert!(Path::new(&resuelto).ends_with("x/y"));
+    }
+
+    #[test]
+    fn un_absoluto_queda_igual_aunque_haya_cwd() {
+        assert_eq!(
+            resolver("/bin/bash", Some(CWD)),
+            OsString::from("/bin/bash")
+        );
+    }
+
+    #[test]
+    fn un_nombre_pelado_queda_igual_y_se_busca_por_path() {
+        assert_eq!(resolver("htop", Some(CWD)), OsString::from("htop"));
+    }
+
+    #[test]
+    fn sin_cwd_ningun_programa_cambia() {
+        for arg0 in ["subdir/tool", "./guion", "../x/y", "/bin/bash", "htop"] {
+            assert_eq!(resolver(arg0, None), OsString::from(arg0), "arg0: {arg0}");
+        }
     }
 }

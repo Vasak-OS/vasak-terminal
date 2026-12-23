@@ -295,3 +295,15 @@ fn si_la_ventana_muere_al_arrancar_se_mata_el_hijo() {
         "el hijo se debe cosechar para no dejar un zombi"
     );
 }
+
+#[test]
+fn async_create_shell_resuelve_el_programa_contra_el_cwd() {
+    let comandos = read_source("src/commands.rs");
+    let cuerpo = cuerpo_de(&comandos, "pub async fn async_create_shell");
+
+    assert!(
+        cuerpo.contains("CommandBuilder::new(resolver_programa("),
+        "el comando debe construirse con resolver_programa, no con argv[0] crudo: \
+         portable-pty no resuelve `subdir/tool` contra el cwd"
+    );
+}

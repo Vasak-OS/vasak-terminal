@@ -19,6 +19,12 @@ pub struct TerminalSession {
     pub reader: AsyncMutex<Option<Box<dyn Read + Send>>>,
     pub shell_started: AsyncMutex<bool>,
     pub shell_pid: AsyncMutex<Option<u32>>,
+    /// El `starttime` (campo 22 de `/proc/<pid>/stat`) de la shell, capturado al
+    /// arrancarla. Identifica **esta** encarnación del proceso: un pid cosechado
+    /// que el núcleo reusa para otro proceso tiene otro `starttime`, así que
+    /// comparar el `starttime` antes de señalar evita mandarle SIGHUP a un proceso
+    /// ajeno que heredó el número. `None` si no se pudo leer al arrancar.
+    pub shell_starttime: AsyncMutex<Option<u64>>,
     /// Se pone en `false` al cerrar la pestaña, para que el lector corte.
     ///
     /// El hilo lector tiene su propio `Arc<TerminalSession>` y está bloqueado en

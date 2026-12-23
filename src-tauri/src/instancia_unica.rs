@@ -32,35 +32,81 @@ struct Servicio {
 
 #[interface(name = "org.vasakos.Terminal.SingleInstance")]
 impl Servicio {
-    /// La llama una segunda invocación con su pid, su `argv` y su `cwd`. El pid es
-    /// el del proceso que invoca, sobre el bus de sesión del mismo usuario; su
-    /// entorno se lee de `/proc/<pid>/environ`, que el núcleo deja leer sólo al
-    /// dueño del proceso, así que la exposición queda acotada al propio usuario.
-    fn forward(&self, pid: u32, argv: Vec<String>, cwd: String) {
-        // Mientras quien invocó sigue bloqueado en esta llamada, su `/proc` está
-        // disponible. Se lee acá, en el hilo de D-Bus, antes de saltar al
-        // principal. La decisión overlay/ventana también se toma acá, con lógica
-        // pura (`decidir_forward`), para no depender de un runtime de Tauri.
+    /// La llama una segunda invocación con su `argv` y su `cwd`. Su entorno se lee
+    /// de `/proc/<pid>/environ` del **emisor autenticado** —el pid que el bus
+    /// garantiza por las credenciales de la conexión, no el valor del cuerpo, que
+    /// un par podría poner apuntando a otro proceso o a un número reusado—. El
+    /// núcleo deja leer ese `/proc` sólo a procesos del mismo usuario, así que la
+    /// exposición queda acotada al propio usuario. El `pid` del cuerpo se ignora;
+    /// queda en la firma sólo por compatibilidad de wire con un residente viejo.
+    ///
+    /// Devuelve un error D-Bus si la ventana no se pudo abrir, para que la
+    /// invocación que forwardeó no salga con éxito sin haber abierto ninguna.
+    fn forward(
+        &self,
+        _pid: u32,
+        argv: Vec<String>,
+        cwd: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        // El pid atado a las credenciales del emisor, que sigue vivo y bloqueado en
+        // esta llamada. Se deriva con una conexión D-Bus **aparte**: la llamada
+        // anidada sobre la del object-server —la que sirve este handler— se
+        // deadlockearía, porque el hilo que tendría que leer su respuesta es éste.
+        let pid = pid_del_emisor(&header)?;
         let entorno = entorno_de_proceso(pid);
         let es_overlay = self.app.state::<crate::structs::AppState>().is_overlay;
         let accion = decidir_forward(es_overlay, &argv);
         let app = self.app.clone();
 
-        // La ventana y el overlay son GTK: se tocan en el hilo principal. Esta
-        // función corre en el hilo de D-Bus, y además `OVERLAY_WIN` es un
-        // `thread_local` del hilo principal, donde se arma el desplegable.
-        let _ = app.clone().run_on_main_thread(move || match accion {
-            AccionForward::AlternarOverlay => {
-                let _ = crate::commands::mostrar_overlay();
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.emit("vterminal:toggle-overlay", ());
+        // La ventana y el overlay son GTK: se tocan en el hilo principal, y
+        // `OVERLAY_WIN` es un `thread_local` de ese hilo. Esta función corre en el
+        // hilo de D-Bus; se espera el resultado por un canal para no reportar éxito
+        // si la ventana no llegó a abrirse. Sin deadlock: el principal no espera a
+        // este hilo, sólo corre el cierre encolado y responde.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app_cierre = app.clone();
+        app.run_on_main_thread(move || {
+            let resultado = match accion {
+                AccionForward::AlternarOverlay => {
+                    let _ = crate::commands::mostrar_overlay();
+                    if let Some(window) = app_cierre.get_webview_window("main") {
+                        let _ = window.emit("vterminal:toggle-overlay", ());
+                    }
+                    Ok(())
                 }
-            }
-            AccionForward::AbrirVentana => {
-                crate::abrir_ventana(&app, &argv, PathBuf::from(cwd), entorno);
-            }
-        });
+                AccionForward::AbrirVentana => {
+                    crate::abrir_ventana(&app_cierre, &argv, PathBuf::from(cwd), entorno)
+                }
+            };
+            let _ = tx.send(resultado);
+        })
+        .map_err(|e| {
+            zbus::fdo::Error::Failed(format!("no pude encolar en el hilo principal: {e}"))
+        })?;
+
+        match rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(mensaje)) => Err(zbus::fdo::Error::Failed(mensaje)),
+            Err(_) => Err(zbus::fdo::Error::Failed(
+                "el hilo principal no devolvió un resultado".into(),
+            )),
+        }
     }
+}
+
+/// El pid del emisor de una llamada, derivado de sus credenciales en el bus (no de
+/// un valor del cuerpo, que un par podría falsear). Usa una conexión D-Bus
+/// **aparte** —no la del object-server— para no deadlockear la llamada anidada.
+fn pid_del_emisor(header: &zbus::message::Header<'_>) -> zbus::fdo::Result<u32> {
+    let emisor = header
+        .sender()
+        .ok_or_else(|| zbus::fdo::Error::Failed("invocación sin emisor".into()))?;
+    let conexion = Connection::session()
+        .map_err(|e| zbus::fdo::Error::Failed(format!("sin bus de sesión: {e}")))?;
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&conexion)
+        .map_err(|e| zbus::fdo::Error::Failed(format!("sin proxy de D-Bus: {e}")))?;
+    dbus.get_connection_unix_process_id(zbus::names::BusName::Unique(emisor.clone()))
 }
 
 /// Qué hace el residente con una invocación forwardeada.
@@ -159,12 +205,23 @@ fn tomar_o_forwardear(app: &AppHandle) {
             // Ya hay una corriendo: le pasamos esta invocación. Salimos con éxito
             // sólo si el forward llegó; si falló, el primario pudo caerse y
             // reintentamos tomar el nombre.
-            Err(zbus::Error::NameTaken) => {
-                if forwardear(&nombre, &ruta).is_ok() {
+            Err(zbus::Error::NameTaken) => match forwardear(&nombre, &ruta) {
+                // El forward llegó y abrió la ventana: nada más que hacer acá.
+                Ok(()) => {
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
-            }
+                // Llegó pero el residente no pudo abrir la ventana: no se arranca
+                // una instancia nueva —el primario sigue ahí—; se avisa y se sale
+                // con error en vez de simular éxito.
+                Err(ErrorForward::VentanaFallo(mensaje)) => {
+                    eprintln!("[vasak-terminal] el backend no pudo abrir la ventana: {mensaje}");
+                    app.cleanup_before_exit();
+                    std::process::exit(1);
+                }
+                // No llegó: el primario pudo caerse; se reintenta tomar el nombre.
+                Err(ErrorForward::NoEntregado) => {}
+            },
             Err(error) => {
                 eprintln!("[vasak-terminal] bus de sesión no disponible, arranco normal: {error}");
                 return;
@@ -177,20 +234,55 @@ fn tomar_o_forwardear(app: &AppHandle) {
     );
 }
 
-/// Le manda al backend que ya corre el pid, el `argv` y el `cwd` de esta
-/// invocación. `Err` si no hay a quién pasárselo (el primario se cayó, o no hay
-/// bus): quien llama decide si reintenta tomar el nombre.
-fn forwardear(nombre: &str, ruta: &str) -> Result<(), zbus::Error> {
-    let conexion = Connection::session()?;
+/// Por qué no salió bien un forward.
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorForward {
+    /// El forward llegó y el residente lo rechazó: no pudo abrir la ventana. No se
+    /// reintenta —el primario sigue vivo—; la invocación tiene que avisar y salir
+    /// con código distinto de cero en vez de simular éxito sin ventana.
+    VentanaFallo(String),
+    /// No se pudo entregar: no hay bus, o el primario se cayó entre que vimos el
+    /// nombre tomado y la llamada. Quien llama puede reintentar tomar el nombre.
+    NoEntregado,
+}
+
+/// Le manda al backend que ya corre el `argv` y el `cwd` de esta invocación (y su
+/// pid, que el residente ignora en favor del del emisor). `Err(VentanaFallo)` si el
+/// residente corrió el método y no pudo abrir la ventana; `Err(NoEntregado)` si no
+/// hubo a quién pasárselo.
+fn forwardear(nombre: &str, ruta: &str) -> Result<(), ErrorForward> {
+    let conexion = Connection::session().map_err(|_| ErrorForward::NoEntregado)?;
     let (pid, argv, cwd) = datos_de_forward();
-    conexion.call_method(
+    match conexion.call_method(
         Some(nombre),
         ruta,
         Some(INTERFAZ),
         "Forward",
         &(pid, argv, cwd),
-    )?;
-    Ok(())
+    ) {
+        Ok(_) => Ok(()),
+        Err(zbus::Error::MethodError(nombre_error, detalle, _)) => {
+            Err(clasificar_error_de_metodo(nombre_error.as_str(), detalle))
+        }
+        // No es un error del método: no hay bus, o el primario se cayó. No llegó.
+        Err(_) => Err(ErrorForward::NoEntregado),
+    }
+}
+
+/// Clasifica un `MethodError` del `Forward` por su nombre D-Bus. El residente
+/// contesta `org.freedesktop.DBus.Error.Failed` cuando corrió el método pero no
+/// pudo abrir la ventana; cualquier otro nombre —firma incompatible de un residente
+/// viejo, método desconocido— no es eso, y se trata como no entregado para caer al
+/// arranque normal en vez de abortar la invocación. Pura, para probar la
+/// clasificación sin un bus.
+fn clasificar_error_de_metodo(nombre: &str, detalle: Option<String>) -> ErrorForward {
+    if nombre == "org.freedesktop.DBus.Error.Failed" {
+        ErrorForward::VentanaFallo(
+            detalle.unwrap_or_else(|| "la ventana no se pudo abrir".to_string()),
+        )
+    } else {
+        ErrorForward::NoEntregado
+    }
 }
 
 /// El pid, el `argv` y el `cwd` de este proceso, lo que se le manda al residente.
@@ -362,5 +454,48 @@ mod pruebas {
     #[test]
     fn un_argv_vacio_no_alterna_el_overlay_y_abre_ventana() {
         assert_eq!(decidir_forward(true, &[]), AccionForward::AbrirVentana);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_clasificar_error {
+    use super::{clasificar_error_de_metodo, ErrorForward};
+
+    #[test]
+    fn un_failed_con_detalle_es_que_la_ventana_fallo_con_ese_mensaje() {
+        assert_eq!(
+            clasificar_error_de_metodo(
+                "org.freedesktop.DBus.Error.Failed",
+                Some("algo".to_string())
+            ),
+            ErrorForward::VentanaFallo("algo".to_string())
+        );
+    }
+
+    #[test]
+    fn un_failed_sin_detalle_usa_el_texto_por_defecto() {
+        assert_eq!(
+            clasificar_error_de_metodo("org.freedesktop.DBus.Error.Failed", None),
+            ErrorForward::VentanaFallo("la ventana no se pudo abrir".to_string())
+        );
+    }
+
+    #[test]
+    fn un_metodo_desconocido_no_se_entrego() {
+        assert_eq!(
+            clasificar_error_de_metodo("org.freedesktop.DBus.Error.UnknownMethod", None),
+            ErrorForward::NoEntregado
+        );
+    }
+
+    #[test]
+    fn una_firma_incompatible_de_un_residente_viejo_no_se_entrego() {
+        assert_eq!(
+            clasificar_error_de_metodo(
+                "org.freedesktop.DBus.Error.InvalidArgs",
+                Some("firma".to_string())
+            ),
+            ErrorForward::NoEntregado
+        );
     }
 }

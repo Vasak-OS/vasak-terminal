@@ -63,7 +63,7 @@ fn la_segunda_invocacion_abre_una_ventana_nueva_sobre_el_mismo_backend() {
     );
     let instancia = read_source("src/instancia_unica.rs");
     assert!(
-        instancia.contains("crate::abrir_ventana(&app, &argv"),
+        instancia.contains("crate::abrir_ventana(&app_cierre, &argv"),
         "el forward de instancia única debe llamar a abrir_ventana"
     );
 }
@@ -261,8 +261,17 @@ fn no_se_arranca_una_shell_si_la_ventana_ya_se_cerro() {
          que la sesión entrara al mapa"
     );
     assert!(
-        crear.contains("cerrar_sesion("),
+        crear.contains("cerrar_sesion_de(&session)"),
         "al cortar, debe cerrar la sesión recién creada para no dejar una shell viva"
+    );
+    assert!(
+        crear.contains("Arc::ptr_eq(s, &session)"),
+        "al cortar, sólo se saca del mapa el objeto adquirido: otra ventana pudo \
+         reusar el id y su PTY no se toca"
+    );
+    assert!(
+        !crear.contains("cerrar_sesion(&state"),
+        "no se cierra por id: cerraría el reemplazo de otra ventana"
     );
 }
 
@@ -275,7 +284,7 @@ fn si_la_ventana_muere_al_arrancar_se_mata_el_hijo() {
     // hace que, frente a `cerrar_sesion` (que baja `vivo` antes de leer el pid),
     // al menos uno de los dos vea al otro.
     let registro = crear
-        .find("*session_shell_pid = Some(shell_pid);")
+        .find("*session.shell_pid.lock().await = Some(shell_pid);")
         .expect("async_create_shell debe registrar el pid de la shell");
     let tras_registro = &crear[registro..];
 
@@ -453,7 +462,7 @@ fn forwardear_informa_y_la_segunda_invocacion_sale_cero_solo_si_llego() {
     let instancia = read_source("src/instancia_unica.rs");
 
     assert!(
-        instancia.contains("fn forwardear(nombre: &str, ruta: &str) -> Result<(), zbus::Error>"),
+        instancia.contains("fn forwardear(nombre: &str, ruta: &str) -> Result<(), ErrorForward>"),
         "forwardear debe devolver Result"
     );
     let tomar = cuerpo_de(&instancia, "fn tomar_o_forwardear");
@@ -464,8 +473,18 @@ fn forwardear_informa_y_la_segunda_invocacion_sale_cero_solo_si_llego() {
     let ok = resto.find("forwardear(").expect("se forwardea");
     let salida = resto.find("std::process::exit(0)").expect("sale con 0");
     assert!(
-        resto[ok..salida].contains("is_ok()"),
-        "sólo sale con 0 si el forward llegó"
+        resto[ok..salida].contains("Ok(()) =>"),
+        "sólo sale con 0 si el forward llegó y abrió la ventana"
+    );
+    let fallo = resto
+        .find("ErrorForward::VentanaFallo(")
+        .expect("falta distinguir que la ventana falló");
+    let salida_error = resto[fallo..]
+        .find("std::process::exit(1)")
+        .expect("si la ventana falló en el residente, sale con 1");
+    assert!(
+        !resto[fallo..fallo + salida_error].contains("exit(0)"),
+        "un fallo al abrir la ventana no puede simular éxito"
     );
     assert!(
         tomar.contains("for _ in 0.."),
@@ -479,14 +498,14 @@ fn el_sighup_al_grupo_sale_solo_si_el_pid_sigue_siendo_hijo_nuestro() {
 
     let cierre = cuerpo_de(&commands, "async fn cerrar_sesion_de");
     let chequeo = cierre
-        .find("es_hijo_nuestro(")
-        .expect("cerrar_sesion_de debe comprobar es_hijo_nuestro antes del SIGHUP");
+        .find("es_nuestra_shell(")
+        .expect("cerrar_sesion_de debe comprobar es_nuestra_shell antes del SIGHUP");
     let kill = cierre
         .find("libc::kill(")
         .expect("cerrar_sesion_de debe mandar el SIGHUP al grupo");
     assert!(
         chequeo < kill,
-        "el libc::kill debe ir guardado por es_hijo_nuestro: un PID reusado por el \
+        "el libc::kill debe ir guardado por es_nuestra_shell: un PID reusado por el \
          kernel recibiría el SIGHUP de un proceso ajeno"
     );
     assert_eq!(
@@ -495,25 +514,30 @@ fn el_sighup_al_grupo_sale_solo_si_el_pid_sigue_siendo_hijo_nuestro() {
         "no debe haber otro kill sin guardar"
     );
 
-    let hijo = cuerpo_de(&commands, "fn es_hijo_nuestro");
+    let hijo = cuerpo_de(&commands, "fn es_nuestra_shell");
     assert!(
         hijo.contains("std::process::id()") && hijo.contains("ppid_de_stat("),
-        "es_hijo_nuestro compara el PPID de /proc/<pid>/stat con el pid propio"
+        "es_nuestra_shell compara el PPID de /proc/<pid>/stat con el pid propio"
+    );
+    assert!(
+        hijo.contains("starttime_de_stat("),
+        "es_nuestra_shell compara además el starttime: un pid reusado por el \
+         núcleo tiene otro"
     );
 }
 
 #[test]
-fn cerrar_sesion_delega_en_cerrar_sesion_de_sin_otro_kill() {
+fn el_sighup_vive_solo_en_cerrar_sesion_de_y_no_hay_cierre_por_id() {
     let commands = read_source("src/commands.rs");
 
-    let cierre = cuerpo_de(&commands, "async fn cerrar_sesion(");
     assert!(
-        cierre.contains("cerrar_sesion_de("),
-        "cerrar_sesion debe cerrar con cerrar_sesion_de"
+        !commands.contains("async fn cerrar_sesion("),
+        "no debe haber un cierre por id: cada camino cierra su propio objeto"
     );
+    let cierre = cuerpo_de(&commands, "async fn cerrar_sesion_de");
     assert!(
-        !cierre.contains("libc::kill"),
-        "el SIGHUP vive sólo en cerrar_sesion_de, que lo guarda por PPID"
+        cierre.contains("es_nuestra_shell("),
+        "el SIGHUP vive en cerrar_sesion_de, que lo guarda por PPID y starttime"
     );
 }
 
@@ -687,5 +711,25 @@ fn la_segunda_invocacion_sale_del_proceso_si_el_nombre_ya_esta_tomado() {
     assert!(
         instancia.contains("pub fn init() -> TauriPlugin<Wry>"),
         "falta el plugin que instala la instancia única"
+    );
+}
+
+#[test]
+fn el_forward_lee_el_entorno_del_emisor_autenticado_y_no_del_pid_del_cuerpo() {
+    let instancia = read_source("src/instancia_unica.rs");
+
+    let forward = cuerpo_de(&instancia, "    fn forward(");
+    assert!(
+        forward.contains("pid_del_emisor(&header)"),
+        "el pid sale del emisor autenticado del bus, no de lo que declara el cuerpo"
+    );
+    assert!(
+        forward.contains("_pid: u32") && !forward.contains("entorno_de_proceso(_pid)"),
+        "el pid del cuerpo se ignora: queda sólo por compatibilidad de wire"
+    );
+    let emisor = cuerpo_de(&instancia, "fn pid_del_emisor");
+    assert!(
+        emisor.contains("get_connection_unix_process_id("),
+        "el pid del emisor se pide al bus"
     );
 }

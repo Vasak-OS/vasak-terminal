@@ -240,7 +240,7 @@ pub fn abrir_ventana(
     argv: &[String],
     cwd: PathBuf,
     entorno: Option<Vec<(String, String)>>,
-) {
+) -> Result<(), String> {
     let intent = intent_de_invocacion(argv, cwd, entorno);
 
     let state = app.state::<AppState>();
@@ -263,12 +263,18 @@ pub fn abrir_ventana(
             .build();
 
     if let Err(error) = construccion {
-        eprintln!("[vasak-terminal] no se pudo abrir la ventana nueva: {error}");
         // Sin ventana no hay quién reclame la intención: no dejarla colgada en el
         // mapa ocupando el label.
-        let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.remove(&label);
+        {
+            let mut mapa = state.launch.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.remove(&label);
+        }
+        let mensaje = format!("no se pudo abrir la ventana nueva: {error}");
+        eprintln!("[vasak-terminal] {mensaje}");
+        return Err(mensaje);
     }
+
+    Ok(())
 }
 
 pub fn run(invocacion: Invocacion) {

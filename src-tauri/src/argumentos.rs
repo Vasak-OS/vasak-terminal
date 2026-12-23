@@ -516,16 +516,18 @@ mod pruebas {
 
     #[test]
     fn leer_en_con_rutas_reconoce_un_programa_del_path() {
-        let dir = un_directorio_con("prog-con-rutas", "otro");
+        let dir = un_directorio_con("prog con rutas", "otro");
         let base = un_directorio_con("base-rutas", "otro");
         let rutas = [dir];
 
         let hallado = leer_en_con_rutas(
-            &["-e".to_string(), "prog-con-rutas".to_string()],
+            &["-e".to_string(), "prog con rutas".to_string()],
             &base,
             &rutas,
         );
-        assert_eq!(hallado.comando, comando(&["prog-con-rutas"]));
+        // El nombre lleva espacios: sólo sobrevive entero si se consultan las
+        // `rutas` suministradas; si se ignoraran, se partiría en tres tokens.
+        assert_eq!(hallado.comando, comando(&["prog con rutas"]));
 
         // Con un nombre inexistente y con espacios se parte como línea de shell.
         let ausente = leer_en_con_rutas(

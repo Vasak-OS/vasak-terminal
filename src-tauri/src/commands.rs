@@ -45,6 +45,7 @@ fn create_terminal_session(
         reader: tauri::async_runtime::Mutex::new(Some(reader)),
         shell_started: tauri::async_runtime::Mutex::new(false),
         shell_pid: tauri::async_runtime::Mutex::new(None),
+        shell_starttime: tauri::async_runtime::Mutex::new(None),
         output: std::sync::Mutex::new(None),
         vivo: std::sync::atomic::AtomicBool::new(true),
         window_label: std::sync::Mutex::new(Some(window_label)),
@@ -411,7 +412,21 @@ pub async fn async_create_shell(
     // la sesión entrara al mapa—, no se arranca nada: se cierra la sesión recién
     // creada y se corta, para no dejar una shell sin ventana.
     if app.get_webview_window(&label).is_none() {
-        cerrar_sesion(&state, session_id).await;
+        // Cerrar **sólo el objeto que adquirimos**. Entre crear la sesión y acá,
+        // otra ventana pudo sacar la nuestra del mapa e insertar un reemplazo bajo
+        // el mismo id; sacar por id a secas cerraría el PTY de ese reemplazo ajeno.
+        // Se saca del mapa únicamente si sigue siendo la nuestra, y se cierra la
+        // nuestra en cualquier caso.
+        {
+            let mut sessions = state.sessions.lock().await;
+            if sessions
+                .get(session_id)
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                sessions.remove(session_id);
+            }
+        }
+        cerrar_sesion_de(&session).await;
         return Err("La ventana se cerró antes de arrancar la shell".to_string());
     }
 
@@ -513,8 +528,12 @@ pub async fn async_create_shell(
                 // de esta ventana recibe su shell y no otra copia del programa.
                 let pid = child.process_id();
                 if let Some(shell_pid) = pid {
-                    let mut session_shell_pid = session.shell_pid.lock().await;
-                    *session_shell_pid = Some(shell_pid);
+                    // El `starttime` se lee acá, con el hijo todavía vivo y sin
+                    // cosechar, así que `/proc/<shell_pid>` es sin duda el nuestro.
+                    // Identifica la encarnación para no señalar un pid reusado.
+                    let starttime = starttime_de_proceso(shell_pid);
+                    *session.shell_pid.lock().await = Some(shell_pid);
+                    *session.shell_starttime.lock().await = starttime;
                 }
 
                 // Handshake con el cierre para la ventana que se destruye en pleno
@@ -538,8 +557,17 @@ pub async fn async_create_shell(
                     return Err("La ventana se cerró mientras arrancaba la shell".to_string());
                 }
 
+                let sesion_cosecha = session.clone();
                 thread::spawn(move || {
                     let _ = child.wait();
+                    // Cosechada la shell, su pid ya no identifica nada: se limpia
+                    // para que un cierre tardío no intente señalar un número que el
+                    // núcleo pudo reusar. `block_on` es seguro acá: es un hilo plano,
+                    // no un worker del runtime async.
+                    tauri::async_runtime::block_on(async move {
+                        *sesion_cosecha.shell_pid.lock().await = None;
+                        *sesion_cosecha.shell_starttime.lock().await = None;
+                    });
                 });
                 // Start streaming PTY output to the frontend (push model).
                 if let Some(reader) = session.reader.lock().await.take() {
@@ -622,15 +650,41 @@ pub async fn async_resize_pty(
     resize_result.map_err(|err| err.to_string())
 }
 
-/// ¿El PID sigue siendo un hijo de este backend? Lee `/proc/<pid>/stat` y
-/// compara el PPID con el nuestro. Evita mandarle SIGHUP a un número que ya murió
-/// y que el kernel pudo reusar para un proceso ajeno al terminal.
-fn es_hijo_nuestro(pid: u32) -> bool {
+/// ¿El PID sigue siendo **nuestra** shell? Lee `/proc/<pid>/stat` una vez y exige
+/// que el PPID sea el nuestro y —si se capturó al arrancar— que el `starttime`
+/// coincida. El `starttime` distingue la encarnación: un pid cosechado que el
+/// núcleo reusó para otro proceso tiene otro `starttime` y no pasa, aunque su PPID
+/// también sea nuestro (otra shell nuestra que heredó el número). Sin `starttime`
+/// capturado, cae al chequeo de PPID solo, como antes.
+fn es_nuestra_shell(pid: u32, starttime: Option<u64>) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(contenido) => ppid_de_stat(&contenido) == Some(std::process::id()),
+        Ok(contenido) => {
+            if ppid_de_stat(&contenido) != Some(std::process::id()) {
+                return false;
+            }
+            match starttime {
+                Some(esperado) => starttime_de_stat(&contenido) == Some(esperado),
+                None => true,
+            }
+        }
         // Si ya no está en /proc, murió y fue cosechado: nada que señalar.
         Err(_) => false,
     }
+}
+
+/// El `starttime` —campo 22 de `/proc/<pid>/stat`— de un proceso vivo. `None` si no
+/// se puede leer.
+fn starttime_de_proceso(pid: u32) -> Option<u64> {
+    starttime_de_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// El `starttime` —campo 22— de una línea de `/proc/<pid>/stat`. Como en
+/// `ppid_de_stat`, se parte después del último `)` para saltar el `comm`: a partir
+/// de ahí los campos 3 a 22 son veinte valores separados por espacios, y el
+/// `starttime` es el último de esos.
+fn starttime_de_stat(contenido: &str) -> Option<u64> {
+    let resto = contenido.rsplit_once(')')?.1;
+    resto.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// El PPID —4º campo— de una línea de `/proc/<pid>/stat`. El 2º campo, `comm`, va
@@ -665,8 +719,10 @@ async fn cerrar_sesion_de(sesion: &Arc<TerminalSession>) {
     // sigue siendo nuestro hijo: si ya murió y el kernel reusó el número, el
     // SIGHUP caería sobre un grupo ajeno.
     if let Some(pid) = *sesion.shell_pid.lock().await {
-        if es_hijo_nuestro(pid) {
-            // SAFETY: `pid` salió de `process_id()` de este mismo proceso hijo.
+        let starttime = *sesion.shell_starttime.lock().await;
+        if es_nuestra_shell(pid, starttime) {
+            // SAFETY: `pid` salió de `process_id()` de este mismo proceso hijo, y
+            // `es_nuestra_shell` confirmó que sigue siendo esa misma encarnación.
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGHUP);
             }
@@ -682,21 +738,6 @@ async fn cerrar_sesion_de(sesion: &Arc<TerminalSession>) {
     // y sus descriptores quedan retenidos por cada pestaña cerrada. Soltar el
     // par cierra el esclavo, el maestro devuelve 0 y el hilo termina.
     drop(sesion.pty_pair.lock().await.take());
-}
-
-/// Saca una sesión del mapa por id y la cierra. Idempotente: si no está, no hace
-/// nada.
-async fn cerrar_sesion(state: &AppState, session_id: &str) {
-    let sesion = {
-        let mut sessions = state.sessions.lock().await;
-        sessions.remove(session_id)
-    };
-
-    let Some(sesion) = sesion else {
-        return;
-    };
-
-    cerrar_sesion_de(&sesion).await;
 }
 
 #[tauri::command]
@@ -1246,6 +1287,129 @@ mod tests_ppid_de_stat {
     #[test]
     fn un_ppid_que_no_es_numero_no_tiene_ppid() {
         assert_eq!(ppid_de_stat("1 (bash) S abc 1"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests_starttime {
+    use super::{es_nuestra_shell, starttime_de_proceso, starttime_de_stat};
+    use std::process::{Child, Command, Stdio};
+
+    /// Un `/proc/<pid>/stat` sintético: el valor del campo N (desde el 4) es
+    /// `N * 10`, así el `starttime` —campo 22— tiene que dar exactamente 220 y
+    /// cualquier `nth` corrido devuelve otro número.
+    fn stat_sintetico(comm: &str) -> String {
+        let campos: Vec<String> = (3..=52)
+            .map(|n| {
+                if n == 3 {
+                    "S".to_string()
+                } else {
+                    (n * 10).to_string()
+                }
+            })
+            .collect();
+        format!("4242 ({comm}) {}", campos.join(" "))
+    }
+
+    /// Un hijo nuestro, vivo hasta que el llamador lo mate.
+    fn hijo_dormido() -> Child {
+        Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("sleep debería existir")
+    }
+
+    fn matar(mut hijo: Child) {
+        let _ = hijo.kill();
+        let _ = hijo.wait();
+    }
+
+    #[test]
+    fn el_starttime_es_el_campo_22_del_stat() {
+        assert_eq!(starttime_de_stat(&stat_sintetico("bash")), Some(220));
+    }
+
+    #[test]
+    fn un_comm_con_espacios_y_parentesis_no_corre_el_starttime() {
+        assert_eq!(
+            starttime_de_stat(&stat_sintetico("my (weird) 1 2 3) proc")),
+            Some(220)
+        );
+    }
+
+    #[test]
+    fn una_linea_con_menos_de_22_campos_no_tiene_starttime() {
+        // 19 valores tras el `)`: falta justo el campo 22.
+        let corta = "1 (bash) S 100 1 1 0 -1 4194304 1 2 3 4 5 6 7 8 9 10 11 12";
+        assert_eq!(starttime_de_stat(corta), None);
+        assert_eq!(starttime_de_stat(""), None);
+        assert_eq!(starttime_de_stat("1 (bash)"), None);
+        assert_eq!(starttime_de_stat("sin parentesis 1 2 3"), None);
+    }
+
+    #[test]
+    fn un_starttime_que_no_es_numero_no_se_acepta() {
+        let linea = format!("1 (x) {}", vec!["S"; 20].join(" "));
+        assert_eq!(starttime_de_stat(&linea), None);
+    }
+
+    #[test]
+    fn el_starttime_del_propio_proceso_coincide_con_leer_proc_a_mano() {
+        let a_mano = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let esperado = starttime_de_stat(&a_mano);
+        assert!(esperado.is_some());
+        assert_eq!(starttime_de_proceso(std::process::id()), esperado);
+    }
+
+    #[test]
+    fn un_pid_inexistente_no_tiene_starttime_ni_es_nuestra_shell() {
+        assert_eq!(starttime_de_proceso(u32::MAX), None);
+        assert!(!es_nuestra_shell(u32::MAX, None));
+        assert!(!es_nuestra_shell(u32::MAX, Some(1)));
+    }
+
+    #[test]
+    fn un_hijo_nuestro_con_su_starttime_es_nuestra_shell() {
+        let hijo = hijo_dormido();
+        let st = starttime_de_proceso(hijo.id());
+        assert!(st.is_some());
+        assert!(es_nuestra_shell(hijo.id(), st));
+        matar(hijo);
+    }
+
+    #[test]
+    fn un_hijo_nuestro_con_otro_starttime_no_es_nuestra_shell() {
+        // Mismo pid, mismo PPID, otra encarnación: el pid reusado. Con el chequeo
+        // viejo (sólo PPID) esto daba `true` y se le mandaba SIGHUP.
+        let hijo = hijo_dormido();
+        let st = starttime_de_proceso(hijo.id()).unwrap();
+        assert!(!es_nuestra_shell(hijo.id(), Some(st + 1)));
+        assert!(!es_nuestra_shell(hijo.id(), Some(0)));
+        matar(hijo);
+    }
+
+    #[test]
+    fn sin_starttime_capturado_cae_al_chequeo_de_ppid() {
+        let hijo = hijo_dormido();
+        assert!(es_nuestra_shell(hijo.id(), None));
+        matar(hijo);
+    }
+
+    #[test]
+    fn un_proceso_que_no_es_hijo_nuestro_se_rechaza_aunque_el_starttime_coincida() {
+        let pid = std::process::id();
+        let st = starttime_de_proceso(pid);
+        assert!(!es_nuestra_shell(pid, st));
+    }
+
+    #[test]
+    fn un_hijo_cosechado_deja_de_ser_nuestra_shell() {
+        let hijo = hijo_dormido();
+        let pid = hijo.id();
+        let st = starttime_de_proceso(pid);
+        matar(hijo);
+        assert!(!es_nuestra_shell(pid, st));
     }
 }
 

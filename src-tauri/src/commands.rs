@@ -1603,7 +1603,26 @@ mod tests_teardown {
     /// ¿Este kernel/entorno permite `pidfd_open`? Si no (kernel < 5.3, seccomp),
     /// producción cae al fallback a propósito y las pruebas de pidfd se saltan.
     fn pidfd_soportado() -> bool {
-        abrir_pidfd(std::process::id()).is_some()
+        // SAFETY: `pidfd_open` sobre el propio pid no toca memoria; devuelve un fd
+        // nuevo (que se cierra enseguida) o < 0.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_open,
+                std::process::id() as libc::pid_t,
+                0 as libc::c_uint,
+            )
+        };
+        if r >= 0 {
+            // SAFETY: `r` es un descriptor recién abierto que poseemos.
+            unsafe {
+                libc::close(r as libc::c_int);
+            }
+            return true;
+        }
+        // Sólo ENOSYS cuenta como «sin soporte» (se salta). Cualquier otro error
+        // (EMFILE, etc.) devuelve true: la prueba corre y `abrir_pidfd` falla
+        // adentro, haciendo visible el error inesperado.
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
     }
 
     fn cosechar(mut hijo: Child) {
@@ -1631,10 +1650,13 @@ mod tests_teardown {
             .spawn()
             .expect("sh debería existir");
         let mut linea = String::new();
-        BufReader::new(hijo.stdout.as_mut().expect("stdout con pipe"))
-            .read_line(&mut linea)
-            .expect("el hijo debería avisar que está listo");
-        assert_eq!(linea.trim(), "listo");
+        let leido =
+            BufReader::new(hijo.stdout.as_mut().expect("stdout con pipe")).read_line(&mut linea);
+        if leido.is_err() || linea.trim() != "listo" {
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+            panic!("el hijo debería avisar que está listo (leído: {linea:?})");
+        }
         hijo
     }
 

@@ -1600,6 +1600,17 @@ mod tests_teardown {
     const GRACIA_CORTA: Duration = Duration::from_millis(300);
     const SONDEO_CORTO: Duration = Duration::from_millis(20);
 
+    /// ¿Este kernel/entorno permite `pidfd_open`? Si no (kernel < 5.3, seccomp),
+    /// producción cae al fallback a propósito y las pruebas de pidfd se saltan.
+    fn pidfd_soportado() -> bool {
+        abrir_pidfd(std::process::id()).is_some()
+    }
+
+    fn cosechar(mut hijo: Child) {
+        let _ = hijo.kill();
+        let _ = hijo.wait();
+    }
+
     fn hijo_dormido() -> Child {
         Command::new("sleep")
             .arg("60")
@@ -1629,10 +1640,13 @@ mod tests_teardown {
 
     #[test]
     fn abrir_pidfd_de_un_hijo_vivo_da_un_descriptor() {
-        let mut hijo = hijo_dormido();
-        assert!(abrir_pidfd(hijo.id()).is_some());
-        let _ = hijo.kill();
-        let _ = hijo.wait();
+        if !pidfd_soportado() {
+            return;
+        }
+        let hijo = hijo_dormido();
+        let fd = abrir_pidfd(hijo.id());
+        cosechar(hijo);
+        assert!(fd.is_some());
     }
 
     #[test]
@@ -1642,15 +1656,22 @@ mod tests_teardown {
 
     #[test]
     fn un_pidfd_reporta_vivo_al_hijo_y_deja_de_hacerlo_al_cosecharlo() {
+        if !pidfd_soportado() {
+            return;
+        }
         let mut hijo = hijo_dormido();
-        let fd = abrir_pidfd(hijo.id()).expect("pidfd del hijo vivo");
-        assert!(pidfd_vivo(&fd), "el hijo vivo debe verse vivo");
+        let fd = abrir_pidfd(hijo.id());
+        let vivo_antes = fd.as_ref().map(pidfd_vivo);
 
         hijo.kill().expect("matar al hijo");
         hijo.wait().expect("cosechar al hijo");
+        let vivo_despues = fd.as_ref().map(pidfd_vivo);
 
-        assert!(
-            !pidfd_vivo(&fd),
+        // Se afirma recién con el hijo ya cosechado: un fallo no deja un zombi.
+        assert_eq!(vivo_antes, Some(true), "el hijo vivo debe verse vivo");
+        assert_eq!(
+            vivo_despues,
+            Some(false),
             "un pidfd de un proceso cosechado nunca debe reportar vivo, \
              aunque el número de pid se reusara"
         );
@@ -1658,15 +1679,17 @@ mod tests_teardown {
 
     #[test]
     fn la_escalada_mata_con_sigkill_al_job_que_ignora_sighup() {
+        if !pidfd_soportado() {
+            return;
+        }
         let mut hijo = hijo_que_ignora_sighup();
-        let fd = abrir_pidfd(hijo.id()).expect("pidfd del hijo vivo");
+        let Some(fd) = abrir_pidfd(hijo.id()) else {
+            cosechar(hijo);
+            panic!("pidfd del hijo vivo");
+        };
 
         let hizo_falta_sigkill = escalar_teardown(fd, GRACIA_CORTA, SONDEO_CORTO);
 
-        assert!(
-            hizo_falta_sigkill,
-            "el hijo ignora SIGHUP: la escalada debía llegar al SIGKILL"
-        );
         // El SIGKILL se entrega de forma asíncrona: se sondea acotado en vez de
         // `wait()`, que colgaría 60 s si la escalada no hubiese matado al hijo.
         let mut estado = None;
@@ -1681,6 +1704,10 @@ mod tests_teardown {
             let _ = hijo.kill();
             let _ = hijo.wait();
         }
+        assert!(
+            hizo_falta_sigkill,
+            "el hijo ignora SIGHUP: la escalada debía llegar al SIGKILL"
+        );
         assert_eq!(
             estado.and_then(|e| e.signal()),
             Some(libc::SIGKILL),
@@ -1690,8 +1717,14 @@ mod tests_teardown {
 
     #[test]
     fn la_escalada_no_necesita_sigkill_si_el_hijo_muere_con_sighup() {
+        if !pidfd_soportado() {
+            return;
+        }
         let mut hijo = hijo_dormido();
-        let fd = abrir_pidfd(hijo.id()).expect("pidfd del hijo vivo");
+        let Some(fd) = abrir_pidfd(hijo.id()) else {
+            cosechar(hijo);
+            panic!("pidfd del hijo vivo");
+        };
 
         // Se cosecha en paralelo: un zombi sin cosechar seguiría contando como vivo
         // para el pidfd y la escalada llegaría al SIGKILL sin necesidad.

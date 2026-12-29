@@ -300,7 +300,7 @@ fn si_la_ventana_muere_al_arrancar_se_mata_el_hijo() {
     let camino = &desde_lectura[..fin];
 
     assert!(
-        camino.contains("iniciar_escalada("),
+        camino.contains("iniciar_escalada(fd, shell_pid, starttime)"),
         "si la ventana murió mientras arrancaba, se debe terminar la shell recién \
          creada con la escalada por pidfd (SIGHUP y luego SIGKILL)"
     );
@@ -506,8 +506,8 @@ fn el_teardown_senala_por_pidfd_y_solo_cae_a_proc_si_no_hay_pidfd() {
         .find("shell_pidfd")
         .expect("cerrar_sesion_de debe tomar el pidfd de la sesión");
     let escalada = cierre
-        .find("iniciar_escalada(")
-        .expect("cerrar_sesion_de debe delegar el teardown en iniciar_escalada");
+        .find("iniciar_escalada(fd, pid, starttime)")
+        .expect("cerrar_sesion_de debe pasar el pidfd tomado a iniciar_escalada, no None");
     assert!(
         cierre[toma..].contains(".take()") && toma < escalada,
         "el pidfd se toma (take) antes de escalar: se mueve al hilo de escalada"
@@ -583,7 +583,7 @@ fn el_teardown_vive_solo_en_cerrar_sesion_de_y_no_hay_cierre_por_id() {
     );
     let cierre = cuerpo_de(&commands, "async fn cerrar_sesion_de");
     assert!(
-        cierre.contains("iniciar_escalada("),
+        cierre.contains("iniciar_escalada(fd, pid, starttime)"),
         "el teardown vive en cerrar_sesion_de, que escala por pidfd"
     );
 }

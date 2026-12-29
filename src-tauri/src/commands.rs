@@ -46,6 +46,7 @@ fn create_terminal_session(
         shell_started: tauri::async_runtime::Mutex::new(false),
         shell_pid: tauri::async_runtime::Mutex::new(None),
         shell_starttime: tauri::async_runtime::Mutex::new(None),
+        shell_pidfd: tauri::async_runtime::Mutex::new(None),
         output: std::sync::Mutex::new(None),
         vivo: std::sync::atomic::AtomicBool::new(true),
         window_label: std::sync::Mutex::new(Some(window_label)),
@@ -528,27 +529,32 @@ pub async fn async_create_shell(
                 // de esta ventana recibe su shell y no otra copia del programa.
                 let pid = child.process_id();
                 if let Some(shell_pid) = pid {
-                    // El `starttime` se lee acá, con el hijo todavía vivo y sin
-                    // cosechar, así que `/proc/<shell_pid>` es sin duda el nuestro.
-                    // Identifica la encarnación para no señalar un pid reusado.
+                    // El `starttime` y el `pidfd` se capturan acá, con el hijo
+                    // todavía vivo y sin cosechar, así que `/proc/<shell_pid>` es sin
+                    // duda el nuestro y `pidfd_open` toma un pid que no pudo reusarse.
+                    // El `pidfd` identifica la encarnación sin leer `/proc` y sirve de
+                    // objetivo inmune al reuso para el SIGHUP del cierre y la escalada;
+                    // el `starttime` queda de respaldo si `pidfd_open` falla.
                     let starttime = starttime_de_proceso(shell_pid);
                     *session.shell_pid.lock().await = Some(shell_pid);
                     *session.shell_starttime.lock().await = starttime;
+                    *session.shell_pidfd.lock().await = abrir_pidfd(shell_pid);
                 }
 
                 // Handshake con el cierre para la ventana que se destruye en pleno
                 // arranque. `cerrar_sesion` pone `vivo=false` **antes** de leer el
                 // pid; acá el pid se registra **antes** de leer `vivo`. Con eso, en
                 // cualquier orden al menos uno ve al otro: o el cierre lee el pid y
-                // manda el SIGHUP, o lo matamos nosotros acá. Sin esto, un cierre
+                // termina la shell, o la terminamos nosotros acá. Sin esto, un cierre
                 // que leyó el pid todavía vacío se saltaba el SIGHUP y dejaba el
                 // proceso vivo sin ventana.
                 if !session.vivo.load(std::sync::atomic::Ordering::SeqCst) {
                     if let Some(shell_pid) = pid {
-                        // SAFETY: `shell_pid` salió de `process_id()` de este hijo.
-                        unsafe {
-                            libc::kill(-(shell_pid as i32), libc::SIGHUP);
-                        }
+                        // Misma terminación que el cierre normal: SIGHUP y escalada a
+                        // SIGKILL por el `pidfd` recién capturado, sin bloquear acá.
+                        let fd = session.shell_pidfd.lock().await.take();
+                        let starttime = *session.shell_starttime.lock().await;
+                        iniciar_escalada(fd, shell_pid, starttime);
                     }
                     // Igual hay que cosecharlo para que no quede zombi.
                     thread::spawn(move || {
@@ -562,11 +568,14 @@ pub async fn async_create_shell(
                     let _ = child.wait();
                     // Cosechada la shell, su pid ya no identifica nada: se limpia
                     // para que un cierre tardío no intente señalar un número que el
-                    // núcleo pudo reusar. `block_on` es seguro acá: es un hilo plano,
-                    // no un worker del runtime async.
+                    // núcleo pudo reusar. El `pidfd` se suelta acá (su `OwnedFd`
+                    // cierra el descriptor): si la shell salió sola, el cierre ya no
+                    // tiene a quién escalar. `block_on` es seguro acá: es un hilo
+                    // plano, no un worker del runtime async.
                     tauri::async_runtime::block_on(async move {
                         *sesion_cosecha.shell_pid.lock().await = None;
                         *sesion_cosecha.shell_starttime.lock().await = None;
+                        *sesion_cosecha.shell_pidfd.lock().await = None;
                     });
                 });
                 // Start streaming PTY output to the frontend (push model).
@@ -650,6 +659,117 @@ pub async fn async_resize_pty(
     resize_result.map_err(|err| err.to_string())
 }
 
+/// Gracia que se le da a la shell para irse sola con el SIGHUP antes de escalar a
+/// SIGKILL. Corto deja a medio limpiar a un proceso que atrapa el SIGHUP para
+/// guardar estado (la shell volcando su historial, un editor su buffer); largo
+/// demora soltar el `pidfd` y el hilo de escalada. Dos segundos es el punto medio
+/// convencional.
+const GRACIA_ESCALADA: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Cada cuánto se sondea si la shell sigue viva durante la gracia. Sondear en vez
+/// de dormir la gracia entera deja que la escalada corte apenas la shell se va,
+/// sin esperar los dos segundos completos.
+const INTERVALO_SONDEO: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Abre un `pidfd` del líder recién arrancado. Inmune al reuso: una vez abierto,
+/// señalar por él alcanza exactamente a este proceso o devuelve `ESRCH` si ya
+/// murió, nunca a un pid que el núcleo haya reciclado. `None` si `pidfd_open`
+/// falla —kernel sin el syscall (< 5.3), descriptores agotados, un filtro seccomp—:
+/// el llamador cae entonces al camino por `/proc`. Hay que abrirlo con el hijo
+/// todavía sin cosechar, o el pid ya pudo reusarse.
+fn abrir_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `pidfd_open` no toca memoria del proceso; devuelve un fd nuevo o < 0.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` es un descriptor recién abierto y válido del que tomamos
+    // propiedad; el `OwnedFd` lo cierra al dropearse.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+/// Manda `sig` al proceso del `pidfd`. `true` si el núcleo la aceptó; `false` si el
+/// proceso ya salió y fue cosechado (`ESRCH`) o el syscall falló. La señal `0` no
+/// manda nada: sólo comprueba existencia.
+fn senalar_pidfd(fd: &std::os::fd::OwnedFd, sig: libc::c_int) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fd` es un `pidfd` válido que poseemos; el `siginfo` nulo le pide al
+    // núcleo que arme uno estándar; el flag reservado va en 0.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            sig as libc::c_int,
+            std::ptr::null_mut::<libc::siginfo_t>(),
+            0 as libc::c_uint,
+        )
+    };
+    r == 0
+}
+
+/// ¿El proceso del `pidfd` sigue vivo? Manda la señal `0` —que no entrega nada—,
+/// atada a esta encarnación: devuelve `true` para el proceso vivo (o zombi aún sin
+/// cosechar) y `false` una vez cosechado, nunca golpeando un pid reusado.
+fn pidfd_vivo(fd: &std::os::fd::OwnedFd) -> bool {
+    senalar_pidfd(fd, 0)
+}
+
+/// Núcleo sincrónico de la escalada del cierre, con la gracia inyectada para poder
+/// probarlo con un valor corto. Manda SIGHUP por el `pidfd` (al líder, inmune al
+/// reuso), sondea la vida del proceso hasta `gracia`, y si sigue vivo escala a
+/// SIGKILL. Consume el `pidfd` (lo cierra al terminar). Devuelve si hizo falta el
+/// SIGKILL —el job ignoró el SIGHUP—, para las pruebas.
+fn escalar_teardown(
+    fd: std::os::fd::OwnedFd,
+    gracia: std::time::Duration,
+    intervalo: std::time::Duration,
+) -> bool {
+    senalar_pidfd(&fd, libc::SIGHUP);
+    let limite = std::time::Instant::now() + gracia;
+    while std::time::Instant::now() < limite {
+        if !pidfd_vivo(&fd) {
+            // Se fue sola con el SIGHUP: nada que escalar.
+            return false;
+        }
+        thread::sleep(intervalo);
+    }
+    if pidfd_vivo(&fd) {
+        senalar_pidfd(&fd, libc::SIGKILL);
+        true
+    } else {
+        false
+    }
+}
+
+/// Termina la shell de una sesión que se cierra, sin bloquear al que cierra.
+///
+/// Con `pidfd` (camino normal): lanza un hilo aparte que hace la escalada SIGHUP →
+/// gracia → SIGKILL por el `pidfd`, así el cierre retorna sin esperar la gracia. El
+/// hilo se lleva sólo el `OwnedFd` —no la sesión—, que vive a lo sumo la gracia y
+/// se cierra al salir el hilo. Sin `pidfd` (fallback, `pidfd_open` había fallado):
+/// cae al comportamiento anterior —SIGHUP al grupo, gateado por la identidad de
+/// `/proc`—, sin escalada, porque un SIGKILL al grupo por número no puede volverse
+/// inmune al reuso.
+fn iniciar_escalada(pidfd: Option<std::os::fd::OwnedFd>, pid: u32, starttime: Option<u64>) {
+    match pidfd {
+        Some(fd) => {
+            thread::spawn(move || {
+                escalar_teardown(fd, GRACIA_ESCALADA, INTERVALO_SONDEO);
+            });
+        }
+        None => {
+            if es_nuestra_shell(pid, starttime) {
+                // SAFETY: `pid` salió de `process_id()` de este mismo hijo, y
+                // `es_nuestra_shell` confirmó que sigue siendo esa encarnación.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGHUP);
+                }
+            }
+        }
+    }
+}
+
 /// ¿El PID sigue siendo **nuestra** shell? Lee `/proc/<pid>/stat` una vez y exige
 /// que el PPID sea el nuestro y —si se capturó al arrancar— que el `starttime`
 /// coincida. El `starttime` distingue la encarnación: un pid cosechado que el
@@ -714,19 +834,19 @@ async fn cerrar_sesion_de(sesion: &Arc<TerminalSession>) {
         *salida = None;
     }
 
-    // Termina la shell y lo que esté corriendo dentro. Al grupo entero y no sólo
-    // al líder: un editor o un `tail -f` también tienen que irse. Sólo si el PID
-    // sigue siendo nuestro hijo: si ya murió y el kernel reusó el número, el
-    // SIGHUP caería sobre un grupo ajeno.
+    // Termina la shell y lo que esté corriendo dentro. Por el `pidfd` del líder:
+    // le manda SIGHUP y, si un job terco lo ignora y sigue vivo tras una gracia,
+    // escala a SIGKILL —todo en un hilo aparte, sin bloquear este cierre—. Señalar
+    // por el `pidfd` es inmune al reuso: alcanza a esta encarnación o da `ESRCH`,
+    // nunca a un pid que el núcleo haya reciclado. Al grupo en primer plano lo
+    // cubre igual el hangup del núcleo cuando se suelta el maestro (abajo), y bash
+    // propaga el SIGHUP del líder a sus jobs. `take()` bajo el lock da propiedad
+    // única del `pidfd`: si el reaper ya lo soltó, acá queda `None` y se cae al
+    // SIGHUP al grupo gateado por `/proc`, sin doble señal.
     if let Some(pid) = *sesion.shell_pid.lock().await {
         let starttime = *sesion.shell_starttime.lock().await;
-        if es_nuestra_shell(pid, starttime) {
-            // SAFETY: `pid` salió de `process_id()` de este mismo proceso hijo, y
-            // `es_nuestra_shell` confirmó que sigue siendo esa misma encarnación.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGHUP);
-            }
-        }
+        let fd = sesion.shell_pidfd.lock().await.take();
+        iniciar_escalada(fd, pid, starttime);
     }
 
     // Y **esto** es lo que despierta al lector: soltar el extremo esclavo del
@@ -1466,5 +1586,175 @@ mod tests_aplicar_entorno {
 
         assert!(cmd.get_env("VIEJO").is_none());
         assert_eq!(cmd.get_env("NUEVO").and_then(|v| v.to_str()), Some("2"));
+    }
+}
+
+#[cfg(test)]
+mod tests_teardown {
+    use super::{abrir_pidfd, escalar_teardown, pidfd_vivo};
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    const GRACIA_CORTA: Duration = Duration::from_millis(300);
+    const SONDEO_CORTO: Duration = Duration::from_millis(20);
+
+    /// ¿Este kernel/entorno permite `pidfd_open`? Si no (kernel < 5.3, seccomp),
+    /// producción cae al fallback a propósito y las pruebas de pidfd se saltan.
+    fn pidfd_soportado() -> bool {
+        // SAFETY: `pidfd_open` sobre el propio pid no toca memoria; devuelve un fd
+        // nuevo (que se cierra enseguida) o < 0.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_open,
+                std::process::id() as libc::pid_t,
+                0 as libc::c_uint,
+            )
+        };
+        if r >= 0 {
+            // SAFETY: `r` es un descriptor recién abierto que poseemos.
+            unsafe {
+                libc::close(r as libc::c_int);
+            }
+            return true;
+        }
+        // Sólo ENOSYS cuenta como «sin soporte» (se salta). Cualquier otro error
+        // (EMFILE, etc.) devuelve true: la prueba corre y `abrir_pidfd` falla
+        // adentro, haciendo visible el error inesperado.
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+    }
+
+    fn cosechar(mut hijo: Child) {
+        let _ = hijo.kill();
+        let _ = hijo.wait();
+    }
+
+    fn hijo_dormido() -> Child {
+        Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("sleep debería existir")
+    }
+
+    /// Un hijo que ignora SIGHUP. Espera a que avise por stdout que ya instaló el
+    /// `trap`: si el SIGHUP llegara antes, el `sh` moriría por la señal y la prueba
+    /// no ejercitaría la escalada. El `exec` conserva la señal ignorada y evita un
+    /// nieto huérfano.
+    fn hijo_que_ignora_sighup() -> Child {
+        let mut hijo = Command::new("sh")
+            .args(["-c", "trap \"\" HUP; echo listo; exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh debería existir");
+        let mut linea = String::new();
+        let leido =
+            BufReader::new(hijo.stdout.as_mut().expect("stdout con pipe")).read_line(&mut linea);
+        if leido.is_err() || linea.trim() != "listo" {
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+            panic!("el hijo debería avisar que está listo (leído: {linea:?})");
+        }
+        hijo
+    }
+
+    #[test]
+    fn abrir_pidfd_de_un_hijo_vivo_da_un_descriptor() {
+        if !pidfd_soportado() {
+            return;
+        }
+        let hijo = hijo_dormido();
+        let fd = abrir_pidfd(hijo.id());
+        cosechar(hijo);
+        assert!(fd.is_some());
+    }
+
+    #[test]
+    fn abrir_pidfd_de_un_pid_inexistente_da_none() {
+        assert!(abrir_pidfd(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn un_pidfd_reporta_vivo_al_hijo_y_deja_de_hacerlo_al_cosecharlo() {
+        if !pidfd_soportado() {
+            return;
+        }
+        let mut hijo = hijo_dormido();
+        let fd = abrir_pidfd(hijo.id());
+        let vivo_antes = fd.as_ref().map(pidfd_vivo);
+
+        hijo.kill().expect("matar al hijo");
+        hijo.wait().expect("cosechar al hijo");
+        let vivo_despues = fd.as_ref().map(pidfd_vivo);
+
+        // Se afirma recién con el hijo ya cosechado: un fallo no deja un zombi.
+        assert_eq!(vivo_antes, Some(true), "el hijo vivo debe verse vivo");
+        assert_eq!(
+            vivo_despues,
+            Some(false),
+            "un pidfd de un proceso cosechado nunca debe reportar vivo, \
+             aunque el número de pid se reusara"
+        );
+    }
+
+    #[test]
+    fn la_escalada_mata_con_sigkill_al_job_que_ignora_sighup() {
+        if !pidfd_soportado() {
+            return;
+        }
+        let mut hijo = hijo_que_ignora_sighup();
+        let Some(fd) = abrir_pidfd(hijo.id()) else {
+            cosechar(hijo);
+            panic!("pidfd del hijo vivo");
+        };
+
+        let hizo_falta_sigkill = escalar_teardown(fd, GRACIA_CORTA, SONDEO_CORTO);
+
+        // El SIGKILL se entrega de forma asíncrona: se sondea acotado en vez de
+        // `wait()`, que colgaría 60 s si la escalada no hubiese matado al hijo.
+        let mut estado = None;
+        for _ in 0..250 {
+            estado = hijo.try_wait().expect("consultar al hijo");
+            if estado.is_some() {
+                break;
+            }
+            std::thread::sleep(SONDEO_CORTO);
+        }
+        if estado.is_none() {
+            let _ = hijo.kill();
+            let _ = hijo.wait();
+        }
+        assert!(
+            hizo_falta_sigkill,
+            "el hijo ignora SIGHUP: la escalada debía llegar al SIGKILL"
+        );
+        assert_eq!(
+            estado.and_then(|e| e.signal()),
+            Some(libc::SIGKILL),
+            "el hijo debe haber muerto por SIGKILL, no seguir vivo ni salir solo"
+        );
+    }
+
+    #[test]
+    fn la_escalada_no_necesita_sigkill_si_el_hijo_muere_con_sighup() {
+        if !pidfd_soportado() {
+            return;
+        }
+        let mut hijo = hijo_dormido();
+        let Some(fd) = abrir_pidfd(hijo.id()) else {
+            cosechar(hijo);
+            panic!("pidfd del hijo vivo");
+        };
+
+        // Se cosecha en paralelo: un zombi sin cosechar seguiría contando como vivo
+        // para el pidfd y la escalada llegaría al SIGKILL sin necesidad.
+        let cosecha = std::thread::spawn(move || hijo.wait().expect("cosechar al hijo"));
+        let hizo_falta_sigkill = escalar_teardown(fd, Duration::from_secs(10), SONDEO_CORTO);
+        let estado = cosecha.join().expect("hilo de cosecha");
+
+        assert!(!hizo_falta_sigkill, "el SIGHUP basta para este hijo");
+        assert_eq!(estado.signal(), Some(libc::SIGHUP));
     }
 }

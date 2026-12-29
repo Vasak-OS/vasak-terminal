@@ -300,9 +300,14 @@ fn si_la_ventana_muere_al_arrancar_se_mata_el_hijo() {
     let camino = &desde_lectura[..fin];
 
     assert!(
-        camino.contains("libc::kill(-") && camino.contains("libc::SIGHUP"),
-        "si la ventana murió mientras arrancaba, se debe mandar SIGHUP al grupo \
-         de la shell recién creada"
+        camino.contains("iniciar_escalada(fd, shell_pid, starttime)"),
+        "si la ventana murió mientras arrancaba, se debe terminar la shell recién \
+         creada con la escalada por pidfd (SIGHUP y luego SIGKILL)"
+    );
+    assert!(
+        !camino.contains("libc::kill("),
+        "este camino no debe señalar por número de pid: sólo por la escalada, \
+         inmune al reuso"
     );
     assert!(
         camino.contains(".wait()"),
@@ -493,25 +498,67 @@ fn forwardear_informa_y_la_segunda_invocacion_sale_cero_solo_si_llego() {
 }
 
 #[test]
-fn el_sighup_al_grupo_sale_solo_si_el_pid_sigue_siendo_hijo_nuestro() {
+fn el_teardown_senala_por_pidfd_y_solo_cae_a_proc_si_no_hay_pidfd() {
     let commands = read_source("src/commands.rs");
 
     let cierre = cuerpo_de(&commands, "async fn cerrar_sesion_de");
-    let chequeo = cierre
+    let toma = cierre
+        .find("shell_pidfd")
+        .expect("cerrar_sesion_de debe tomar el pidfd de la sesión");
+    let escalada = cierre
+        .find("iniciar_escalada(fd, pid, starttime)")
+        .expect("cerrar_sesion_de debe pasar el pidfd tomado a iniciar_escalada, no None");
+    assert!(
+        cierre[toma..].contains(".take()") && toma < escalada,
+        "el pidfd se toma (take) antes de escalar: se mueve al hilo de escalada"
+    );
+    assert!(
+        !cierre.contains("libc::kill("),
+        "cerrar_sesion_de no debe señalar por número de pid: un pid reusado por el \
+         núcleo recibiría la señal de un proceso ajeno"
+    );
+
+    let inicio = cuerpo_de(&commands, "fn iniciar_escalada");
+    let por_pidfd = inicio
+        .find("Some(fd)")
+        .expect("iniciar_escalada debe tener la rama con pidfd");
+    let fallback = inicio
+        .find("None =>")
+        .expect("iniciar_escalada debe tener el fallback sin pidfd");
+    assert!(
+        inicio[por_pidfd..fallback].contains("escalar_teardown(")
+            && !inicio[por_pidfd..fallback].contains("libc::kill("),
+        "con pidfd se escala por escalar_teardown, sin kill por número"
+    );
+    let chequeo = inicio[fallback..]
         .find("es_nuestra_shell(")
-        .expect("cerrar_sesion_de debe comprobar es_nuestra_shell antes del SIGHUP");
-    let kill = cierre
+        .expect("el fallback debe comprobar es_nuestra_shell antes del SIGHUP");
+    let kill = inicio[fallback..]
         .find("libc::kill(")
-        .expect("cerrar_sesion_de debe mandar el SIGHUP al grupo");
+        .expect("el fallback debe mandar el SIGHUP al grupo");
     assert!(
         chequeo < kill,
-        "el libc::kill debe ir guardado por es_nuestra_shell: un PID reusado por el \
-         kernel recibiría el SIGHUP de un proceso ajeno"
+        "en el fallback el libc::kill va guardado por es_nuestra_shell"
     );
     assert_eq!(
-        cierre.matches("libc::kill(").count(),
+        inicio.matches("libc::kill(").count(),
         1,
         "no debe haber otro kill sin guardar"
+    );
+
+    let escalar = cuerpo_de(&commands, "fn escalar_teardown");
+    assert!(
+        escalar.contains("libc::SIGHUP") && escalar.contains("libc::SIGKILL"),
+        "escalar_teardown manda SIGHUP y escala a SIGKILL si el job lo ignora"
+    );
+    assert!(
+        escalar.contains("senalar_pidfd(") && !escalar.contains("libc::kill("),
+        "la escalada señala por pidfd, inmune al reuso de pid"
+    );
+    let senalar = cuerpo_de(&commands, "fn senalar_pidfd");
+    assert!(
+        senalar.contains("SYS_pidfd_send_signal"),
+        "senalar_pidfd usa pidfd_send_signal"
     );
 
     let hijo = cuerpo_de(&commands, "fn es_nuestra_shell");
@@ -527,7 +574,7 @@ fn el_sighup_al_grupo_sale_solo_si_el_pid_sigue_siendo_hijo_nuestro() {
 }
 
 #[test]
-fn el_sighup_vive_solo_en_cerrar_sesion_de_y_no_hay_cierre_por_id() {
+fn el_teardown_vive_solo_en_cerrar_sesion_de_y_no_hay_cierre_por_id() {
     let commands = read_source("src/commands.rs");
 
     assert!(
@@ -536,8 +583,8 @@ fn el_sighup_vive_solo_en_cerrar_sesion_de_y_no_hay_cierre_por_id() {
     );
     let cierre = cuerpo_de(&commands, "async fn cerrar_sesion_de");
     assert!(
-        cierre.contains("es_nuestra_shell("),
-        "el SIGHUP vive en cerrar_sesion_de, que lo guarda por PPID y starttime"
+        cierre.contains("iniciar_escalada(fd, pid, starttime)"),
+        "el teardown vive en cerrar_sesion_de, que escala por pidfd"
     );
 }
 

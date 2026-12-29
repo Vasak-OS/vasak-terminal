@@ -25,6 +25,16 @@ pub struct TerminalSession {
     /// comparar el `starttime` antes de señalar evita mandarle SIGHUP a un proceso
     /// ajeno que heredó el número. `None` si no se pudo leer al arrancar.
     pub shell_starttime: AsyncMutex<Option<u64>>,
+    /// Un `pidfd` del líder de la shell, capturado al arrancarla. A diferencia del
+    /// número de pid, un `pidfd` está atado a **esta** encarnación del proceso:
+    /// señalar por él alcanza exactamente a este líder o devuelve `ESRCH` si ya
+    /// murió, nunca a un pid que el núcleo haya reusado. Por eso es el camino
+    /// primario para el SIGHUP del cierre y para la escalada a SIGKILL, inmune al
+    /// TOCTOU entre comprobar la identidad y señalar. `None` si `pidfd_open` falló
+    /// (kernel sin el syscall, fds agotadas): ahí el cierre cae al chequeo por
+    /// `/proc` (`shell_starttime`) y al SIGHUP al grupo. Se suelta al cosechar la
+    /// shell o al cerrar la sesión (el `OwnedFd` cierra el descriptor al dropearse).
+    pub shell_pidfd: AsyncMutex<Option<std::os::fd::OwnedFd>>,
     /// Se pone en `false` al cerrar la pestaña, para que el lector corte.
     ///
     /// El hilo lector tiene su propio `Arc<TerminalSession>` y está bloqueado en
